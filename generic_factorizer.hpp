@@ -309,7 +309,7 @@ std::optional<T> inv_mod_binary(const T& a_in, const T& m) {
     return std::nullopt;
 }
 
-// --- Канонические формулы Монтгомери (при условии Z_diff = 1) ---
+// --- Канонические формулы Монтгомери ---
 
 template <typename T>
 inline MontgomeryPoint<T> montgomery_double(const MontgomeryPoint<T>& P,
@@ -336,7 +336,7 @@ inline MontgomeryPoint<T> montgomery_double(const MontgomeryPoint<T>& P,
 template <typename T>
 inline MontgomeryPoint<T> montgomery_add(const MontgomeryPoint<T>& P,
                                          const MontgomeryPoint<T>& Q,
-                                         const T& x_diff,
+                                         const MontgomeryPoint<T>& D,
                                          const BarrettReducer<T::BITS>& br) {
     const T& n = br.modulus();
     T u1 = mod_add(P.X, P.Z, n);
@@ -350,9 +350,15 @@ inline MontgomeryPoint<T> montgomery_add(const MontgomeryPoint<T>& P,
     T add_t = mod_add(t1, t2, n);
     T sub_t = mod_sub(t1, t2, n);
 
+    // Дифференциальное сложение, где D = P - Q задаётся ПРОЕКТИВНО
+    // (X_D : Z_D), а не только аффинной x-координатой:
+    //   x(P+Q) = Z_D*(X1*X2 - Z1*Z2)^2 / (X_D*(Z1*X2 - X1*Z2)^2).
+    // При Z_D = 1 это прежняя формула Z_out = sub_t^2 * X_D, но теперь
+    // корректно и для ненормированной разности (важно для giant-step).
     T X_out = br.sqr(add_t);
     T Z_out = br.sqr(sub_t);
-    Z_out = br.mul(Z_out, x_diff);
+    X_out = br.mul(X_out, D.Z);
+    Z_out = br.mul(Z_out, D.X);
 
     return {X_out, Z_out};
 }
@@ -389,10 +395,10 @@ MontgomeryPoint<T> montgomery_multiply(uint32_t k,
     int msb = 31 - std::countl_zero(k);
     for (int bit = msb - 1; bit >= 0; --bit) {
         if ((k >> bit) & 1) {
-            R0 = montgomery_add(R1, R0, P.X, br);
+            R0 = montgomery_add(R1, R0, P, br);
             R1 = montgomery_double(R1, A24, br);
         } else {
-            R1 = montgomery_add(R0, R1, P.X, br);
+            R1 = montgomery_add(R0, R1, P, br);
             R0 = montgomery_double(R0, A24, br);
         }
     }
@@ -484,7 +490,7 @@ std::optional<T> ecm_stage2(MontgomeryPoint<T>& Q,
         }
 
         if (m < m_max) {
-            MontgomeryPoint<T> G_next = montgomery_add(G_curr, G1, G_prev.X, br);
+            MontgomeryPoint<T> G_next = montgomery_add(G_curr, G1, G_prev, br);
             G_prev = G_curr;
             G_curr = G_next;
         }
