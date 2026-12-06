@@ -380,6 +380,9 @@ MontgomeryPoint<T> montgomery_multiply(uint32_t k,
                                        const MontgomeryPoint<T>& P,
                                        const T& A24,
                                        const BarrettReducer<T::BITS>& br) {
+    // k = 0 даёт точку на бесконечности (Z = 0), а не P.
+    if (k == 0)
+        return {T(1), T(0)};
     MontgomeryPoint<T> R0 = P;
     MontgomeryPoint<T> R1 = montgomery_double(P, A24, br);
 

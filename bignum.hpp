@@ -125,17 +125,14 @@ public:
 
     constexpr UInt() : w{} {}
 
-    constexpr UInt(uint64_t v) : w{}
+    // Единый шаблонный конструктор от любого целого: перегрузки
+    // (uint64_t/uint32_t/int) давали неоднозначность для unsigned long long
+    // на LP64-платформах (Linux/macOS) и для unsigned long на LLP64 (MSVC).
+    template <typename I>
+    requires std::is_integral_v<I>
+    constexpr UInt(I v) : w{}
     {
-        w[0] = v;
-    }
-    constexpr UInt(uint32_t v) : w{}
-    {
-        w[0] = v;
-    }
-    constexpr UInt(int v) : w{}
-    {
-        w[0] = static_cast<uint64_t>(static_cast<int64_t>(v));
+        w[0] = static_cast<uint64_t>(v);
     }
 
     template <uint32_t OtherBits>
@@ -278,7 +275,11 @@ public:
     uint64_t divrem_u64(uint64_t d) noexcept
     {
         if (d == 0)
+        {
+            // Как и divide(): при делении на ноль частное — 0.
+            std::memset(w, 0, sizeof(w));
             return 0;
+        }
 #if defined(__SIZEOF_INT128__)
         unsigned __int128 rem = 0;
         // Незначащие старшие слова пропускаем: числа в SIQS — это 3–6 слов, и
@@ -306,15 +307,22 @@ public:
         }
         return rem;
 #else
+        // Платформа без __int128 и без _udiv128 (например, 32-битный MSVC):
+        // битовое деление «в столбик» с одновременным заполнением частного.
+        UInt q(0);
         uint64_t rem = 0;
         const uint32_t top = bit_width();
         for (uint32_t b = top; b-- > 0;)
         {
             uint64_t two = (rem << 1) | static_cast<uint64_t>(get_bit(b));
             if ((rem >> 63) || two >= d)
+            {
                 two -= d;
+                q.set_bit(b);
+            }
             rem = two;
         }
+        *this = q;
         return rem;
 #endif
     }
@@ -725,6 +733,7 @@ class BarrettReducer
 
     T m_mod;
     DoubleT m_mu;
+    DoubleT m_mod_sq;
     uint32_t m_k = 0;
 
 public:
@@ -732,7 +741,11 @@ public:
 
     explicit BarrettReducer(const T &mod) : m_mod(mod)
     {
-        if (mod <= T(3))
+        // m = 0 не поддерживается: reduce() возвращает 0, pow_mod() сам
+        // отсекает такие модули. Для m = 1, 2, 3 редуктор строится как обычно —
+        // ранний выход оставлял m_mu = 0, из-за чего reduce() вычитал модуль
+        // по одному разу (для m = 2/3 это фактически зависание).
+        if (mod.is_zero())
             return;
         m_k = mod.bit_width();
 
@@ -755,6 +768,11 @@ public:
             m_mu = q0;
             m_mu.shl(1);
         }
+
+        // Верхняя граница «штатного» диапазона z: произведение двух вычетов
+        // всегда < m^2. Для z >= m^2 (например, при вызове reduce() с
+        // произвольным 2N-битным числом) точный остаток берётся делением.
+        m_mod_sq = DoubleT(m_mod) * DoubleT(m_mod);
 
         // Проверка корректности редукции: (m-2)(m-3) mod m == 6, (m-1)^2 == 1.
         if (mod > T(6))
@@ -780,8 +798,17 @@ public:
 
     [[nodiscard]] inline T reduce(const DoubleT &z) const noexcept
     {
+        if (m_mod.is_zero())
+            return T(0);
         if (z < DoubleT(m_mod))
             return z.template truncate<Bits>();
+        if (z >= m_mod_sq)
+        {
+            // Вне диапазона Барретта (z < m^2) — точное деление.
+            DoubleT rem;
+            DoubleT::divide(z, DoubleT(m_mod), &rem);
+            return rem.template truncate<Bits>();
+        }
 
         DoubleT q1 = z;
         q1.shr(m_k + 1);
@@ -868,6 +895,8 @@ inline void square_mod(UInt<Bits> &x, const UInt<Bits> &m) noexcept
 template <uint32_t Bits>
 inline UInt<Bits> pow_mod(UInt<Bits> base, UInt<Bits> exp, const UInt<Bits> &m) noexcept
 {
+    if (m <= UInt<Bits>(1))
+        return UInt<Bits>(0); // x^e mod 0 и mod 1 — 0 (как в mul_mod)
     BarrettReducer<Bits> br(m);
     UInt<Bits> res(1);
     if (base >= m)

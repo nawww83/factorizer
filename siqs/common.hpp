@@ -67,7 +67,7 @@ inline u64 mul_mod64(u64 a, u64 b, u64 m)
     for (int bit = 127; bit >= 0; --bit)
     {
         const u64 bit_val = (bit >= 64) ? ((hi >> (bit - 64)) & 1ULL) : ((lo >> bit) & 1ULL);
-        const u64 two = (rem << 1) | bit_val;
+        u64 two = (rem << 1) | bit_val;
         if ((rem >> 63) || two >= m)
             two -= m;
         rem = two;
@@ -79,7 +79,7 @@ inline u64 mul_mod64(u64 a, u64 b, u64 m)
 
 inline u64 pow_mod64(u64 base, u64 exp, u64 m)
 {
-    if (m == 1)
+    if (m <= 1)
         return 0;
     u64 res = 1;
     base %= m;
@@ -106,21 +106,54 @@ inline u64 gcd64(u64 a, u64 b)
 
 inline u64 inv_mod64(u64 a, u64 m)
 {
-    i64 t = 0, newt = 1;
-    i64 r = static_cast<i64>(m), newr = static_cast<i64>(a % m);
+    if (m <= 1)
+        return 0;
+    a %= m;
+    if (a == 0)
+        return 0;
+
+#if defined(__SIZEOF_INT128__)
+    // Коэффициенты Безу не превосходят m, а q*|newt| <= m, поэтому
+    // знакового 128-битного типа хватает для любого u64-модуля.
+    __int128 t = 0, newt = 1;
+    __int128 r = static_cast<__int128>(m);
+    __int128 newr = static_cast<__int128>(a);
     while (newr != 0)
     {
-        i64 q = r / newr;
-        i64 tmp_t = t - q * newt;
+        const __int128 q = r / newr;
+        const __int128 tmp_t = t - q * newt;
         t = newt;
         newt = tmp_t;
-        i64 tmp_r = r - q * newr;
+        const __int128 tmp_r = r - q * newr;
         r = newr;
         newr = tmp_r;
     }
+    if (r != 1)
+        return 0; // обратного нет
     if (t < 0)
-        t += static_cast<i64>(m);
+        t += static_cast<__int128>(m);
     return static_cast<u64>(t);
+#else
+    // Без __int128 — расширенный Евклид с коэффициентами по модулю m:
+    // беззнаковая арифметика, без переполнения i64 (старая версия ломалась
+    // при m >= 2^63).
+    u64 t = 0, newt = 1;
+    u64 r = m, newr = a;
+    while (newr != 0)
+    {
+        const u64 q = r / newr;
+        const u64 prod = mul_mod64(q % m, newt, m);
+        const u64 nt = (t >= prod) ? (t - prod) : (m - (prod - t));
+        t = newt;
+        newt = nt;
+        const u64 tmp_r = r - q * newr;
+        r = newr;
+        newr = tmp_r;
+    }
+    if (r != 1)
+        return 0;
+    return t;
+#endif
 }
 
 // Детерминированный тест Миллера — Рабина для u64.
@@ -296,6 +329,8 @@ inline u32 tonelli_shanks(u64 n, u32 p)
 
 inline Big pow_mod_big(Big base, u64 exp, const Big &m)
 {
+    if (m <= Big(1))
+        return Big(0); // x^e mod 0 и mod 1 — 0 (как в mul_mod)
     BarrettReducer<512> br(m);
     Big res(1);
     if (base >= m)

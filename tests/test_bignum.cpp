@@ -113,6 +113,51 @@ int main()
     UInt<128> sq = UInt<128>::fromString("15241578750190521"); // 123456789^2
     assert(bignum::ops::isqrt<128>(sq).to_u64() == 123456789ULL);
 
+    // divrem_u64: частное и остаток должны удовлетворять q*d + r == x.
+    // (Раньше резервная ветка без __int128 возвращала только остаток,
+    // оставляя в числе исходное значение вместо частного.)
+    {
+        const UInt<256> orig = UInt<256>::fromString(
+            "340282366920938463463374607431768211455999");
+        const uint64_t d = 1000000007ULL;
+        UInt<256> w = orig;
+        const uint64_t rem = w.divrem_u64(d);
+        assert(rem < d);
+        assert(w * UInt<256>(d) + UInt<256>(rem) == orig);
+
+        UInt<256> z = orig;
+        assert(z.divrem_u64(0) == 0);
+        assert(z.is_zero());
+    }
+
+    // BarrettReducer: малые модули и z вне диапазона z < m^2.
+    {
+        const UInt<128> aa = UInt<128>::fromString(
+            "340282366920938463463374607431768211455");
+        const UInt<128> bb = UInt<128>::fromString(
+            "123456789012345678901234567890");
+        for (uint64_t mv : {2ULL, 3ULL, 5ULL, 17ULL})
+        {
+            const UInt<128> m(mv);
+            BarrettReducer<128> br(m);
+            assert(br.mul(aa, bb) == UInt<128>::mul_mod(aa, bb, m));
+            const UInt<256> z = UInt<128>::mult_ext(aa, aa);
+            assert(br.reduce(z) == UInt<128>::mul_mod(aa, aa, m));
+        }
+    }
+
+    // pow_mod для m = 0 и m = 1 (x^e mod 1 == 0).
+    assert(bignum::ops::pow_mod<128>(UInt<128>(5), UInt<128>(0), UInt<128>(1)).is_zero());
+    assert(bignum::ops::pow_mod<128>(UInt<128>(5), UInt<128>(3), UInt<128>(1)).is_zero());
+    assert(bignum::ops::pow_mod<128>(UInt<128>(5), UInt<128>(0), UInt<128>(0)).is_zero());
+
+    // Конструктор от целого не должен быть неоднозначным для ULL на LP64.
+    {
+        UInt<128> c1(1000000007ULL);
+        UInt<128> c2 = 1000000007ULL;
+        assert(c1 == c2);
+    }
+
     std::fprintf(stderr, "bignum self-test: OK\n");
     return 0;
 }

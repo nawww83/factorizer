@@ -18,8 +18,7 @@ static bool check(const std::string &dec)
         std::printf("  делитель не найден\n");
         return false;
     }
-    UInt<512> q;
-    UInt<512>::divide(n, *d, &q);
+    UInt<512> q = UInt<512>::divide(n, *d, nullptr);
     std::printf("  p = %s\n  q = %s\n", d->toString().c_str(), q.toString().c_str());
     return *d > UInt<512>(1) && *d < n && (n % *d).is_zero();
 }
