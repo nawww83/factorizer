@@ -1,0 +1,785 @@
+#pragma once
+
+// ---------------------------------------------------------------------------
+// gnfs/sqrt.hpp — извлечение корней в GNFS.
+//
+// Рациональная сторона: X = f'(m) * prod p^(e_p/2) mod N — точный квадратный
+// корень из prod(a - b*m), посчитанный по факторизациям соотношений.
+//
+// Алгебраическая сторона: prod(a - b*alpha) является квадратом в Z[alpha]
+// (с точностью до единицы). Корень ищется через F_{q^d}: квадратный корень
+// в конечном поле + подъём Ньютона—Гензеля в базе q до нужной точности,
+// после чего коэффициенты подставляются в x = m.
+//
+// Код вынесен из прежней реализации (gnfs_legacy.hpp) с двумя отличиями:
+//   * набор двучленов (a,b) берётся из Relation::ab (после фильтрации LP
+//     строка склеена из нескольких соотношений — их и перемножаем);
+//   * все помощники стали свободными функциями шаблона по типу числа.
+// ---------------------------------------------------------------------------
+
+#include "common.hpp"
+#include "relation.hpp"
+
+namespace bignum::gnfs {
+
+using RadixQ = std::vector<u32>;
+
+inline int legendre_symbol64(u64 a, u64 p)
+{
+    a %= p;
+    if (a == 0)
+        return 0;
+    const u64 r = pow_mod64(a, (p - 1) / 2, p);
+    if (r == 1)
+        return 1;
+    if (r == p - 1)
+        return -1;
+    return 0;
+}
+
+inline std::vector<u32> poly_mul_mod_q(const std::vector<u32> &A,
+                                       const std::vector<u32> &B,
+                                       const std::vector<u32> &f_mod, u32 q)
+{
+    const size_t d = f_mod.size() - 1;
+    std::vector<u64> prod(2 * d - 1, 0);
+    for (size_t i = 0; i < d; ++i) {
+        if (A[i] == 0)
+            continue;
+        for (size_t j = 0; j < d; ++j)
+            prod[i + j] = (prod[i + j] + 1ULL * A[i] * B[j]) % q;
+    }
+    for (int i = static_cast<int>(2 * d - 2); i >= static_cast<int>(d); --i) {
+        const u64 lead = prod[static_cast<size_t>(i)] % q;
+        if (lead == 0)
+            continue;
+        for (size_t j = 0; j < d; ++j) {
+            const u64 sub = (lead * f_mod[j]) % q;
+            prod[static_cast<size_t>(i) - d + j] =
+                (prod[static_cast<size_t>(i) - d + j] + q - sub) % q;
+        }
+    }
+    std::vector<u32> res(d);
+    for (size_t i = 0; i < d; ++i)
+        res[i] = static_cast<u32>(prod[i] % q);
+    return res;
+}
+
+inline std::vector<u32> poly_pow_mod_q(std::vector<u32> base, u64 exp,
+                                       const std::vector<u32> &f_mod, u32 q)
+{
+    const size_t d = f_mod.size() - 1;
+    std::vector<u32> res(d, 0);
+    res[0] = 1;
+    while (exp > 0) {
+        if (exp & 1)
+            res = poly_mul_mod_q(res, base, f_mod, q);
+        base = poly_mul_mod_q(base, base, f_mod, q);
+        exp >>= 1;
+    }
+    return res;
+}
+
+inline void poly_trim_mod_q(std::vector<u32> &v)
+{
+    while (!v.empty() && v.back() == 0)
+        v.pop_back();
+}
+
+inline u32 inv_mod_q(u32 a, u32 p)
+{
+    u64 t = 0, newt = 1;
+    i64 r = p, newr = static_cast<i64>(a % p);
+    while (newr != 0) {
+        const i64 qq = r / newr;
+        const i64 tmp = static_cast<i64>(t) - qq * static_cast<i64>(newt);
+        t = static_cast<u64>(newt);
+        newt = static_cast<u64>(tmp);
+        const i64 tr = r - qq * newr;
+        r = newr;
+        newr = tr;
+    }
+    if (r != 1)
+        return 0;
+    if (static_cast<i64>(t) < 0)
+        t += p;
+    return static_cast<u32>(t);
+}
+
+inline std::vector<u32> poly_gcd_mod_q(std::vector<u32> a, std::vector<u32> b, u32 q)
+{
+    poly_trim_mod_q(a);
+    poly_trim_mod_q(b);
+    while (!b.empty()) {
+        const u32 inv_lead = inv_mod_q(b.back(), q);
+        std::vector<u32> r = a;
+        while (!r.empty() && r.size() >= b.size()) {
+            const size_t shift = r.size() - b.size();
+            const u32 coef = static_cast<u32>(1ULL * r.back() * inv_lead % q);
+            if (coef != 0) {
+                for (size_t i = 0; i < b.size(); ++i) {
+                    const u64 sub = 1ULL * b[i] * coef % q;
+                    r[shift + i] = static_cast<u32>((r[shift + i] + q - sub) % q);
+                }
+            }
+            poly_trim_mod_q(r);
+        }
+        a = std::move(b);
+        b = std::move(r);
+    }
+    return a;
+}
+
+// Критерий Фробениуса: f степени d неприводим над F_q.
+inline bool is_irreducible_mod_q_fast(const std::vector<u32> &f_mod, u32 q)
+{
+    const size_t d = f_mod.size() - 1;
+    if (d < 2)
+        return false;
+
+    std::vector<size_t> need_k;
+    for (size_t pp = 2; pp <= d; ++pp) {
+        if (d % pp != 0)
+            continue;
+        bool is_prime = true;
+        for (size_t t = 2; t * t <= pp; ++t)
+            if (pp % t == 0) {
+                is_prime = false;
+                break;
+            }
+        if (is_prime)
+            need_k.push_back(d / pp);
+    }
+
+    std::vector<u32> g(d, 0);
+    g[1] = 1;
+    for (size_t k = 1; k <= d; ++k) {
+        g = poly_pow_mod_q(g, q, f_mod, q);
+        if (k == d) {
+            for (size_t i = 0; i < d; ++i) {
+                const u32 want = (i == 1) ? 1u : 0u;
+                if (g[i] != want)
+                    return false;
+            }
+        } else if (std::find(need_k.begin(), need_k.end(), k) != need_k.end()) {
+            std::vector<u32> diff = g;
+            diff[1] = (diff[1] + q - 1) % q;
+            auto gd = poly_gcd_mod_q(f_mod, diff, q);
+            poly_trim_mod_q(gd);
+            const bool is_one = gd.empty() || (gd.size() == 1 && gd[0] != 0);
+            if (!is_one)
+                return false;
+        }
+    }
+    return true;
+}
+
+// --- арифметика с фиксированной базой q^K (уравновешенное представление) ---
+
+inline RadixQ rq_add(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
+{
+    RadixQ res(K, 0);
+    u32 carry = 0;
+    for (size_t i = 0; i < K; ++i) {
+        const u32 av = (i < a.size()) ? a[i] : 0;
+        const u32 bv = (i < b.size()) ? b[i] : 0;
+        const u32 s = av + bv + carry;
+        if (s >= q) {
+            res[i] = s - q;
+            carry = 1;
+        } else {
+            res[i] = s;
+            carry = 0;
+        }
+    }
+    return res;
+}
+
+inline RadixQ rq_sub(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
+{
+    RadixQ res(K, 0);
+    i64 borrow = 0;
+    for (size_t i = 0; i < K; ++i) {
+        const i64 av = (i < a.size()) ? static_cast<i64>(a[i]) : 0;
+        const i64 bv = (i < b.size()) ? static_cast<i64>(b[i]) : 0;
+        const i64 dif = av - bv - borrow;
+        if (dif < 0) {
+            res[i] = static_cast<u32>(dif + static_cast<i64>(q));
+            borrow = 1;
+        } else {
+            res[i] = static_cast<u32>(dif);
+            borrow = 0;
+        }
+    }
+    return res;
+}
+
+inline RadixQ rq_mul(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
+{
+    std::vector<u64> acc(K, 0);
+    const size_t a_len = std::min(a.size(), K);
+    const size_t b_len = std::min(b.size(), K);
+    for (size_t i = 0; i < a_len; ++i) {
+        const u64 ai = a[i];
+        if (ai == 0)
+            continue;
+        const size_t max_j = std::min(b_len, K - i);
+        for (size_t j = 0; j < max_j; ++j)
+            acc[i + j] += ai * b[j];
+    }
+    RadixQ res(K, 0);
+    u64 carry = 0;
+    for (size_t i = 0; i < K; ++i) {
+        const u64 cur = acc[i] + carry;
+        res[i] = static_cast<u32>(cur % q);
+        carry = cur / q;
+    }
+    return res;
+}
+
+template <typename T>
+inline RadixQ rq_from_T(T val, u32 q, size_t K)
+{
+    RadixQ res(K, 0);
+    for (size_t i = 0; i < K && !val.is_zero(); ++i) {
+        res[i] = ::bignum::ops::rem_u32(val, q);
+        val = ::bignum::ops::div_by_u32(val, q);
+    }
+    return res;
+}
+
+inline RadixQ rq_from_signed(i64 val, u32 q, size_t K)
+{
+    const bool neg = (val < 0);
+    u64 abs_v = static_cast<u64>(neg ? -val : val);
+    RadixQ pos(K, 0);
+    for (size_t i = 0; i < K && abs_v > 0; ++i) {
+        pos[i] = static_cast<u32>(abs_v % q);
+        abs_v /= q;
+    }
+    if (!neg)
+        return pos;
+    return rq_sub(RadixQ(K, 0), pos, q, K);
+}
+
+inline RadixQ rq_extend_sign(RadixQ v, size_t k_out, u32 q)
+{
+    if (v.size() < k_out) {
+        const u32 fill = (!v.empty() && v.back() > q / 2) ? q - 1 : 0;
+        v.resize(k_out, fill);
+    }
+    return v;
+}
+
+inline std::vector<RadixQ> poly_mul_radix_q(const std::vector<RadixQ> &A,
+                                            const std::vector<RadixQ> &B,
+                                            const std::vector<RadixQ> &f_rq, u32 q, size_t K,
+                                            size_t d)
+{
+    std::vector<RadixQ> prod(2 * d - 1, RadixQ(K, 0));
+    for (size_t i = 0; i < d; ++i) {
+        for (size_t j = 0; j < d; ++j) {
+            const RadixQ term = rq_mul(A[i], B[j], q, K);
+            prod[i + j] = rq_add(prod[i + j], term, q, K);
+        }
+    }
+    for (int i = static_cast<int>(2 * d - 2); i >= static_cast<int>(d); --i) {
+        const RadixQ &lead = prod[static_cast<size_t>(i)];
+        for (size_t j = 0; j < d; ++j) {
+            const RadixQ sub = rq_mul(lead, f_rq[j], q, K);
+            prod[static_cast<size_t>(i) - d + j] =
+                rq_sub(prod[static_cast<size_t>(i) - d + j], sub, q, K);
+        }
+    }
+    prod.resize(d);
+    return prod;
+}
+
+inline size_t binomial_bits(i64 a, u32 b)
+{
+    const u64 ua = static_cast<u64>(a < 0 ? -a : a);
+    return static_cast<size_t>(std::max<int>(std::bit_width(ua), std::bit_width(b)));
+}
+
+template <typename T>
+class SqrtComputer
+{
+public:
+    SqrtComputer(const T &n, const PolyModel<T> &model)
+        : m_n(n), m_model(model), m_d(model.d)
+    {
+        m_coeffs = model.coeffs;
+        m_m = model.m;
+        // f'(m) mod N
+        T deriv(0);
+        T m_pow(1);
+        for (int i = 1; i <= m_d; ++i) {
+            T term = ::bignum::ops::div_r(m_coeffs[static_cast<size_t>(i)], m_n);
+            ::bignum::ops::mult_mod(term, T(static_cast<u64>(i)), m_n);
+            ::bignum::ops::mult_mod(term, m_pow, m_n);
+            deriv = deriv + term;
+            if (deriv >= m_n)
+                deriv = deriv - m_n;
+            ::bignum::ops::mult_mod(m_pow, m_m, m_n);
+        }
+        m_deriv_m = deriv;
+        m_coeff_bits = 0;
+        for (const auto &c : m_coeffs)
+            m_coeff_bits = std::max<size_t>(m_coeff_bits, c.bit_width());
+    }
+
+    // X = f'(m) * prod p^(e/2) mod N (рациональная сторона).
+    std::optional<T> rational_x(const std::vector<const Relation *> &rels) const
+    {
+        // Индексы RFB и значения больших простых — разные пространства ключей,
+        // поэтому считаем их раздельно.
+        std::unordered_map<u32, u32> fb_powers; // индекс в RFB -> показатель
+        std::unordered_map<u32, u32> lp_powers; // само простое -> показатель
+        for (const Relation *r : rels) {
+            for (size_t i = 0; i < r->rat_idx.size(); ++i)
+                fb_powers[r->rat_idx[i]] += r->rat_pow[i];
+            for (const auto &e : r->lp_rat)
+                lp_powers[e.first] += e.second;
+        }
+        T x(1);
+        for (const auto &kv : fb_powers) {
+            const u32 half = kv.second / 2;
+            if (half == 0)
+                continue;
+            if (kv.first >= m_p_rat.size())
+                return std::nullopt;
+            T v(m_p_rat[kv.first]);
+            ::bignum::ops::int_power_mod(v, T(static_cast<u64>(half)), m_n);
+            ::bignum::ops::mult_mod(x, v, m_n);
+        }
+        for (const auto &kv : lp_powers) {
+            const u32 half = kv.second / 2;
+            if (half == 0)
+                continue;
+            T v(kv.first);
+            ::bignum::ops::int_power_mod(v, T(static_cast<u64>(half)), m_n);
+            ::bignum::ops::mult_mod(x, v, m_n);
+        }
+        T out = x;
+        ::bignum::ops::mult_mod(out, m_deriv_m, m_n);
+        return out;
+    }
+
+    // Y: квадратный корень из f'(alpha)^2 * prod(a - b*alpha).
+    std::optional<T> algebraic_y(const std::vector<const Relation *> &rels) const
+    {
+        std::vector<std::pair<i64, u32>> pairs;
+        double norm_bits = 0.0;
+        for (const Relation *r : rels) {
+            for (const auto &ab : r->ab)
+                pairs.push_back(ab);
+            for (size_t k = 0; k < r->alg_idx.size(); ++k) {
+                const u32 ai = r->alg_idx[k];
+                if (ai < m_p_bound.size())
+                    norm_bits += r->alg_pow[k]
+                                 * std::log2(static_cast<double>(m_p_bound[ai]));
+            }
+            for (const auto &e : r->lp_alg)
+                norm_bits += e.second * std::log2(static_cast<double>(e.first));
+        }
+        if (pairs.empty())
+            return std::nullopt;
+        return compute_sqrt(pairs, norm_bits);
+    }
+
+    void set_alg_bounds(const std::vector<u32> &bounds) { m_p_bound = bounds; }
+    void set_rat_bounds(const std::vector<u32> &bounds) { m_p_rat = bounds; }
+
+private:
+    std::optional<T> compute_sqrt(const std::vector<std::pair<i64, u32>> &pairs,
+                                  double norm_bits) const
+    {
+        const size_t d = static_cast<size_t>(m_d);
+        // --- выбор q ---
+        u32 q = 0;
+        std::vector<u32> f_mod_q(d + 1, 0);
+        const size_t q_bit_cap = std::min<size_t>(24, static_cast<size_t>(120) / std::max<size_t>(1, d));
+        for (u32 cand = static_cast<u32>((u64(1) << q_bit_cap) - 1) | 1u; cand >= 2003; cand -= 2) {
+            bool is_p = true;
+            for (u32 div = 3; 1ULL * div * div <= cand; div += 2)
+                if (cand % div == 0) {
+                    is_p = false;
+                    break;
+                }
+            if (!is_p)
+                continue;
+            bool ok = true;
+            for (size_t i = 0; i <= d; ++i) {
+                f_mod_q[i] = ::bignum::ops::rem_u32(m_coeffs[i], cand);
+                if (i == d && f_mod_q[i] != 1)
+                    ok = false;
+            }
+            if (!ok)
+                continue;
+            std::vector<u32> fv(f_mod_q.begin(), f_mod_q.end());
+            poly_trim_mod_q(fv);
+            if (fv.size() != d + 1)
+                continue;
+            if (is_irreducible_mod_q_fast(fv, cand)) {
+                q = cand;
+                break;
+            }
+        }
+        if (q == 0) {
+            if (std::getenv("GNFS_DBG_SQRT"))
+                std::fprintf(stderr, "DBG sqrt: q not found\n");
+            return std::nullopt;
+        }
+
+        // --- f'(x)^2 * prod(a - b*x) в F_q ---
+        std::vector<u32> f_deriv_q(d, 0);
+        for (size_t i = 1; i <= d; ++i)
+            f_deriv_q[i - 1] = static_cast<u32>((1ULL * i * f_mod_q[i]) % q);
+        std::vector<u32> prod_q = poly_mul_mod_q(f_deriv_q, f_deriv_q, f_mod_q, q);
+        for (const auto &ab : pairs) {
+            std::vector<u32> lin(d, 0);
+            i64 a_m = ab.first % static_cast<i64>(q);
+            if (a_m < 0)
+                a_m += static_cast<i64>(q);
+            const u32 b_m = ab.second % q;
+            lin[0] = static_cast<u32>(a_m);
+            lin[1] = (b_m == 0) ? 0 : (q - b_m);
+            prod_q = poly_mul_mod_q(prod_q, lin, f_mod_q, q);
+        }
+
+        U128 q_pow(1);
+        for (size_t i = 0; i < d; ++i)
+            q_pow = q_pow * U128(q);
+
+        auto is_field_one = [&](const std::vector<u32> &v) {
+            if (v[0] != 1)
+                return false;
+            for (size_t i = 1; i < d; ++i)
+                if (v[i] != 0)
+                    return false;
+            return true;
+        };
+        auto is_field_zero = [&](const std::vector<u32> &v) {
+            for (size_t i = 0; i < d; ++i)
+                if (v[i] != 0)
+                    return false;
+            return true;
+        };
+        auto poly_pow_field = [&](std::vector<u32> base, U128 e) {
+            std::vector<u32> res(d, 0);
+            res[0] = 1;
+            while (e > U128(0)) {
+                if ((e.to_u64() & 1) != 0)
+                    res = poly_mul_mod_q(res, base, f_mod_q, q);
+                base = poly_mul_mod_q(base, base, f_mod_q, q);
+                e >>= 1;
+            }
+            return res;
+        };
+        auto field_sqrt = [&](const std::vector<u32> &a) -> std::optional<std::vector<u32>> {
+            if (is_field_zero(a))
+                return std::vector<u32>(d, 0);
+            U128 t = q_pow - U128(1);
+            u32 S = 0;
+            while ((t.to_u64() & 1) == 0) {
+                t >>= 1;
+                ++S;
+            }
+            if (S == 1) {
+                auto s = poly_pow_field(a, (q_pow + U128(1)) >> 2);
+                auto sq = poly_mul_mod_q(s, s, f_mod_q, q);
+                return (sq == a) ? std::optional<std::vector<u32>>(s) : std::nullopt;
+            }
+            const U128 exp_legendre = t << (S - 1);
+            std::vector<u32> z;
+            bool found = false;
+            for (u32 c = 0; c < q && !found; ++c) {
+                std::vector<u32> cand(d, 0);
+                cand[0] = c;
+                if (d > 1)
+                    cand[1] = 1;
+                auto leg = poly_pow_field(cand, exp_legendre);
+                if (!is_field_one(leg)) {
+                    z = std::move(cand);
+                    found = true;
+                }
+            }
+            if (!found)
+                return std::nullopt;
+
+            std::vector<u32> R = poly_pow_field(a, (t + U128(1)) >> 1);
+            std::vector<u32> b = poly_pow_field(a, t);
+            std::vector<u32> c = poly_pow_field(z, t);
+            u32 r = S;
+            while (!is_field_one(b)) {
+                u32 i = 0;
+                std::vector<u32> b_pow = b;
+                while (i < r) {
+                    if (is_field_one(b_pow))
+                        break;
+                    b_pow = poly_mul_mod_q(b_pow, b_pow, f_mod_q, q);
+                    ++i;
+                }
+                if (i == 0 || i >= r)
+                    return std::nullopt;
+                std::vector<u32> t2 = c;
+                for (u32 k = 0; k + 1 < r - i; ++k)
+                    t2 = poly_mul_mod_q(t2, t2, f_mod_q, q);
+                R = poly_mul_mod_q(R, t2, f_mod_q, q);
+                const auto t2_sq = poly_mul_mod_q(t2, t2, f_mod_q, q);
+                b = poly_mul_mod_q(b, t2_sq, f_mod_q, q);
+                c = t2_sq;
+                r = i;
+            }
+            const auto sq = poly_mul_mod_q(R, R, f_mod_q, q);
+            return (sq == a) ? std::optional<std::vector<u32>>(R) : std::nullopt;
+        };
+        auto compute_inv_sqrt =
+            [&](const std::vector<u32> &p_in) -> std::optional<std::vector<u32>> {
+            if (is_field_zero(p_in))
+                return std::nullopt;
+            return field_sqrt(poly_pow_field(p_in, q_pow - U128(2)));
+        };
+
+        bool negate_prod = false;
+        std::vector<u32> inv_sqrt_q;
+        bool sqrt_field_ok = false;
+        for (int attempt = 0; attempt < 2 && !sqrt_field_ok; ++attempt) {
+            if (attempt == 1) {
+                negate_prod = true;
+                for (size_t i = 0; i < d; ++i)
+                    if (prod_q[i] != 0)
+                        prod_q[i] = q - prod_q[i];
+            }
+            auto s_opt = compute_inv_sqrt(prod_q);
+            if (!s_opt)
+                continue;
+            const auto sq_q = poly_mul_mod_q(*s_opt, *s_opt, f_mod_q, q);
+            const auto check_one = poly_mul_mod_q(prod_q, sq_q, f_mod_q, q);
+            if (is_field_one(check_one)) {
+                inv_sqrt_q = std::move(*s_opt);
+                sqrt_field_ok = true;
+            }
+        }
+        if (!sqrt_field_ok) {
+            if (std::getenv("GNFS_DBG_SQRT"))
+                std::fprintf(stderr, "DBG sqrt: prod not square mod q=%u (pairs=%zu)\n",
+                             q, pairs.size());
+            return std::nullopt;
+        }
+
+        // Верхняя оценка размера коэффициентов корня. У произведения
+        // prod (a - b*x) максимальный коэффициент не превосходит
+        // prod (|a| + b), поэтому коэффициенты корня — примерно вдвое меньше.
+        double pair_bits = 0.0;
+        for (const auto &ab : pairs) {
+            const u64 ua = static_cast<u64>(ab.first < 0 ? -ab.first : ab.first);
+            pair_bits += std::log2(static_cast<double>(std::max<u64>(ua, ab.second) + 1));
+        }
+        u64 need_bits =
+            std::max<u64>(static_cast<u64>(0.55 * pair_bits) + 1024,
+                          static_cast<u64>(norm_bits * 1.5 / (2.0 * static_cast<double>(d))) + 512);
+        const size_t q_bits = static_cast<size_t>(std::bit_width(q - 1));
+        auto digits_for_bits = [&](u64 bits) -> size_t {
+            return static_cast<size_t>((bits + q_bits - 1) / q_bits) + 4;
+        };
+
+        auto lift_root = [&](size_t K, std::vector<RadixQ> &f_out, std::vector<RadixQ> &prod_out,
+                             std::vector<RadixQ> &sqrt_out) {
+            f_out.assign(d + 1, RadixQ(K, 0));
+            for (size_t i = 0; i <= d; ++i)
+                f_out[i] = rq_from_T(m_coeffs[i], q, K);
+
+            std::vector<RadixQ> f_deriv_rq(d, RadixQ(K, 0));
+            for (size_t i = 1; i <= d; ++i) {
+                const RadixQ deg_rq = rq_from_signed(static_cast<i64>(i), q, K);
+                f_deriv_rq[i - 1] = rq_mul(f_out[i], deg_rq, q, K);
+            }
+            auto f_deriv_sq_rq = poly_mul_radix_q(f_deriv_rq, f_deriv_rq, f_out, q, K, d);
+
+            prod_out = build_product_tree(pairs, f_out, q, K);
+            for (auto &coeff : prod_out)
+                coeff = rq_extend_sign(std::move(coeff), K, q);
+            prod_out = poly_mul_radix_q(prod_out, f_deriv_sq_rq, f_out, q, K, d);
+            if (negate_prod) {
+                const RadixQ zero_rq(K, 0);
+                for (size_t i = 0; i < d; ++i)
+                    prod_out[i] = rq_sub(zero_rq, prod_out[i], q, K);
+            }
+
+            size_t cur_K = 1;
+            std::vector<RadixQ> S(d, RadixQ(1, 0));
+            for (size_t i = 0; i < d; ++i)
+                S[i][0] = inv_sqrt_q[i];
+            const u32 inv2_q = (q + 1) / 2;
+
+            while (cur_K < K) {
+                const size_t next_K = std::min(cur_K * 2, K);
+                std::vector<RadixQ> f_cur(d + 1, RadixQ(next_K, 0));
+                for (size_t i = 0; i <= d; ++i)
+                    std::copy_n(f_out[i].begin(), next_K, f_cur[i].begin());
+
+                std::vector<RadixQ> prod_cur(d, RadixQ(next_K, 0));
+                for (size_t i = 0; i < d; ++i) {
+                    std::copy_n(prod_out[i].begin(), next_K, prod_cur[i].begin());
+                    S[i] = rq_extend_sign(std::move(S[i]), next_K, q);
+                }
+                auto S2 = poly_mul_radix_q(S, S, f_cur, q, next_K, d);
+                auto P_S2 = poly_mul_radix_q(prod_cur, S2, f_cur, q, next_K, d);
+                std::vector<RadixQ> three_minus(d, RadixQ(next_K, 0));
+                RadixQ three_rq(next_K, 0);
+                three_rq[0] = 3;
+                const RadixQ zero_rq(next_K, 0);
+                RadixQ half_rq(next_K, 0);
+                half_rq[0] = inv2_q;
+                for (size_t k = 1; k < next_K; ++k)
+                    half_rq[k] = (q - 1) / 2;
+                for (size_t i = 0; i < d; ++i) {
+                    three_minus[i] = (i == 0) ? rq_sub(three_rq, P_S2[0], q, next_K)
+                                              : rq_sub(zero_rq, P_S2[i], q, next_K);
+                    three_minus[i] = rq_mul(three_minus[i], half_rq, q, next_K);
+                }
+                S = poly_mul_radix_q(S, three_minus, f_cur, q, next_K, d);
+                cur_K = next_K;
+            }
+            sqrt_out = poly_mul_radix_q(prod_out, S, f_out, q, K, d);
+        };
+
+        auto root_fits = [&](const std::vector<RadixQ> &c_rq, size_t K) {
+            for (const auto &c : c_rq) {
+                const u32 fill = (c.back() > q / 2) ? (q - 1) : 0;
+                size_t free_digits = 0;
+                while (free_digits < K && c[K - 1 - free_digits] == fill)
+                    ++free_digits;
+                if (free_digits < 3)
+                    return false;
+            }
+            return true;
+        };
+
+        std::vector<RadixQ> f_full, prod_full, sqrt_rq;
+        size_t target_K = digits_for_bits(need_bits);
+        bool root_ok = false;
+        for (int attempt = 0; attempt < 10 && !root_ok; ++attempt) {
+            lift_root(target_K, f_full, prod_full, sqrt_rq);
+            root_ok = root_fits(sqrt_rq, target_K);
+            if (std::getenv("GNFS_DBG_SQRT")) {
+                auto sq_full = poly_mul_radix_q(sqrt_rq, sqrt_rq, f_full, q, target_K, d);
+                bool ok_K = true;
+                for (size_t i = 0; i < d && ok_K; ++i)
+                    if (sq_full[i] != prod_full[i])
+                        ok_K = false;
+                std::fprintf(stderr, "DBG sqrt: check K=%zu pairs=%zu sqrt^2==P:%s fits=%d\n",
+                             target_K, pairs.size(), ok_K ? "OK" : "BROKEN",
+                             static_cast<int>(root_ok));
+            }
+            if (!root_ok) {
+                need_bits = static_cast<u64>(need_bits * 1.6);
+                target_K = digits_for_bits(need_bits);
+            }
+        }
+        if (!root_ok) {
+            if (std::getenv("GNFS_DBG_SQRT"))
+                std::fprintf(stderr, "DBG sqrt: root does not fit (K=%zu, need_bits=%llu)\n",
+                             target_K, (unsigned long long)need_bits);
+            return std::nullopt;
+        }
+
+        // Подстановка x = m.
+        T Y(0);
+        T m_pow(1);
+        for (size_t i = 0; i < d; ++i) {
+            const RadixQ &c_rq = sqrt_rq[i];
+            const bool is_neg = (c_rq.back() > q / 2);
+            const RadixQ abs_rq =
+                is_neg ? rq_sub(RadixQ(target_K, 0), c_rq, q, target_K) : c_rq;
+            T c_mod_n(0);
+            for (int k = static_cast<int>(target_K) - 1; k >= 0; --k) {
+                ::bignum::ops::mult_mod(c_mod_n, T(q), m_n);
+                c_mod_n = c_mod_n + T(abs_rq[static_cast<size_t>(k)]);
+                if (c_mod_n >= m_n)
+                    c_mod_n = c_mod_n - m_n;
+            }
+            ::bignum::ops::mult_mod(c_mod_n, m_pow, m_n);
+            if (!is_neg) {
+                Y = Y + c_mod_n;
+                if (Y >= m_n)
+                    Y = Y - m_n;
+            } else {
+                Y = (Y >= c_mod_n) ? (Y - c_mod_n) : (m_n - (c_mod_n - Y));
+            }
+            ::bignum::ops::mult_mod(m_pow, m_m, m_n);
+        }
+        return Y;
+    }
+
+    std::vector<RadixQ> build_product_tree(const std::vector<std::pair<i64, u32>> &pairs,
+                                           const std::vector<RadixQ> &f_rq, u32 q, size_t K) const
+    {
+        const size_t d = static_cast<size_t>(m_d);
+        const size_t q_bits = static_cast<size_t>(32 - std::countl_zero(q));
+        const size_t reduce_extra =
+            (d > 1 ? d - 1 : 1) * m_coeff_bits + 2 * static_cast<size_t>(std::bit_width(d)) + 2;
+        auto digits_for_bits = [&](u64 bits) -> size_t {
+            const u64 digits = (bits + q_bits - 1) / q_bits + 4;
+            return static_cast<size_t>(std::min<u64>(K, digits));
+        };
+        auto extend_node = [&](std::vector<RadixQ> node, size_t k_out) {
+            for (auto &c : node)
+                c = rq_extend_sign(std::move(c), k_out, q);
+            return node;
+        };
+
+        std::vector<std::vector<RadixQ>> level;
+        std::vector<u64> node_bits;
+        level.reserve(pairs.size());
+        node_bits.reserve(pairs.size());
+        for (const auto &ab : pairs) {
+            const u64 bits = binomial_bits(ab.first, ab.second);
+            const size_t k_leaf = digits_for_bits(bits);
+            std::vector<RadixQ> lin(d, RadixQ(k_leaf, 0));
+            lin[0] = rq_from_signed(ab.first, q, k_leaf);
+            lin[1] = rq_from_signed(-static_cast<i64>(ab.second), q, k_leaf);
+            level.push_back(std::move(lin));
+            node_bits.push_back(bits);
+        }
+        while (level.size() > 1) {
+            std::vector<std::vector<RadixQ>> next_level;
+            std::vector<u64> next_bits;
+            next_level.reserve((level.size() + 1) / 2);
+            next_bits.reserve((level.size() + 1) / 2);
+            for (size_t i = 0; i + 1 < level.size(); i += 2) {
+                const u64 bits = node_bits[i] + node_bits[i + 1] + reduce_extra;
+                const size_t k_lvl = digits_for_bits(bits);
+                auto lhs = extend_node(std::move(level[i]), k_lvl);
+                auto rhs = extend_node(std::move(level[i + 1]), k_lvl);
+                next_level.push_back(poly_mul_radix_q(lhs, rhs, f_rq, q, k_lvl, d));
+                next_bits.push_back(bits);
+            }
+            if (level.size() & 1) {
+                next_level.push_back(std::move(level.back()));
+                next_bits.push_back(node_bits.back());
+            }
+            level = std::move(next_level);
+            node_bits = std::move(next_bits);
+        }
+        if (level.empty()) {
+            std::vector<RadixQ> one(d, RadixQ(1, 0));
+            one[0][0] = 1;
+            return one;
+        }
+        return level[0];
+    }
+
+    T m_n;
+    PolyModel<T> m_model;
+    int m_d = 5;
+    std::vector<T> m_coeffs;
+    T m_m;
+    T m_deriv_m;
+    size_t m_coeff_bits = 0;
+    std::vector<u32> m_p_bound;
+    std::vector<u32> m_p_rat;
+};
+
+} // namespace bignum::gnfs

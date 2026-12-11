@@ -183,7 +183,7 @@ FactorizerBackend::FactorizerBackend(QObject *parent)
     QSettings s;
     m_darkMode = s.value("UI/darkMode", true).toBool(); // по умолчанию true
     m_method = s.value("Algorithms/method", 0).toInt();
-    if (m_method < 0 || m_method > 1)
+    if (m_method < 0 || m_method > 2)
         m_method = 0;
 }
 
@@ -208,7 +208,7 @@ void FactorizerBackend::setDarkMode(bool val)
 
 void FactorizerBackend::setMethod(int val)
 {
-    if (val < 0 || val > 1)
+    if (val < 0 || val > 2)
         val = 0;
     if (m_method != val) {
         m_method = val;
@@ -369,10 +369,14 @@ void FactorizerBackend::startFactorization(const QString &numberStr, int bitWidt
     QString ecmNote;
     if (method == 1)
         ecmNote = ", метод: SIQS (без ограничения по разрядности)";
+    else if (method == 2)
+        ecmNote = ", метод: GNFS (числовое решето)";
+    else if (val.bitLength <= ::bignum::generic_ecm::kGnfsAutoBits)
+        ecmNote = ", метод: SIQS (решето)";
     else if (val.bitLength <= ::bignum::generic_ecm::kSieveMaxBits)
-        ecmNote = ", ECM не применяется (решето SIQS)";
+        ecmNote = ", метод: GNFS + SIQS (решето)";
     else
-        ecmNote = ", метод: ECM + Поллард (решето SIQS не применяется)";
+        ecmNote = ", метод: ECM + Поллард (решето не применяется)";
 
     setStatus(QString("Выполняется факторизация (%1 бит)%2...")
                   .arg(val.bitLength)

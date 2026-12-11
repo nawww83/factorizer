@@ -34,6 +34,14 @@ qt_add_executable(appfactorizer
     siqs/poly_batch.hpp
     siqs/driver.hpp
     generic_factorizer.hpp
+    gnfs.hpp
+    gnfs/common.hpp
+    gnfs/relation.hpp
+    gnfs/sieve.hpp
+    gnfs/filter.hpp
+    gnfs/la.hpp
+    gnfs/sqrt.hpp
+    gnfs/driver.hpp
     cpu_topology.hpp
 )
 

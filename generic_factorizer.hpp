@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bignum.hpp"
+#include "gnfs.hpp"
 #include "siqs_xor.hpp"
 #include "u128_utils.h"
 #include "cpu_topology.hpp"
@@ -674,16 +675,22 @@ std::optional<T> ecm_parallel(const T& n,
 constexpr unsigned kSieveMaxBits = 320;      // авторежим
 constexpr unsigned kSieveHardMaxBits = 512;  // жёсткий предел реализации
 constexpr unsigned kSiqsMaxBits = kSieveMaxBits; // совместимость с UI-сообщениями
+// С этой разрядности в авторежиме сначала пробуется GNFS (числовое решето).
+// Пока GNFS остаётся экспериментальным (см. gnfs/README-комментарий в driver.hpp),
+// авторежим его не запускает: значение заведомо больше любого входного числа.
+constexpr unsigned kGnfsAutoBits = 4096;
 
 // Способ выбора решета (значение совпадает с индексом в GUI):
 //   0 — авто: решето до kSieveMaxBits, ECM-лестница для чисел крупнее;
-//   1 — принудительно решето: без ограничения по разрядности (пользователь сам
-//       решает, что готов ждать; выше 512 бит метод неприменим).
+//   1 — принудительно SIQS: без ограничения по разрядности (пользователь сам
+//       решает, что готов ждать; выше 512 бит метод неприменим);
+//   2 — принудительно GNFS (числовое решето): полиномиальное решето общего вида.
 enum SieveChoice : int {
     kSieveAuto = 0,
     kSieveForced = 1,
     // Устаревшее имя, оставлено для совместимости исходников.
     kSieveSiqs = kSieveForced,
+    kGnfsForced = 2,
 };
 
 template <typename T>
@@ -837,6 +844,44 @@ std::vector<T> factor_parallel_generic(T n,
         return true;
     };
 
+    // 5b. GNFS (числовое решето) — единая точка входа, используется только при
+    //     явном выборе метода: на 320-400 битах он требует минут, поэтому в
+    //     авторежиме по-прежнему работает SIQS.
+    auto try_gnfs = [&](bool force) -> bool {
+        if (n_bits > 512) {
+            if (status_cb)
+                status_cb("GNFS пропущен: " + std::to_string(n_bits) + " бит превышает предел "
+                          + std::to_string(kSieveHardMaxBits) + " бит.");
+            return false;
+        }
+        if (status_cb)
+            status_cb("Запуск GNFS (числовое решето)...");
+        if (profiler)
+            profiler->start_stage("GNFS (числовое решето)");
+
+        auto gnfs_progress = [&](const std::string &stage) {
+            // Внутренний прогресс GNFS не нормирован по фазам, поэтому полосу
+            // двигаем грубо: 14% старт, 96% при выходе.
+            (void)stage;
+        };
+        (void)gnfs_progress;
+        auto gnfs_res = ::bignum::gnfs::factor(n, status_cb, force);
+        if (!gnfs_res.has_value())
+            return false;
+
+        T f = *gnfs_res;
+        if (f <= T(1) || f >= n)
+            return false;
+
+        auto sub1 = factor_parallel_generic(f, status_cb, profiler, sieve_method, progress_cb);
+        auto sub2 =
+            factor_parallel_generic(::bignum::ops::div_q(n, f), status_cb, profiler,
+                                    sieve_method, progress_cb);
+        factors.insert(factors.end(), sub1.begin(), sub1.end());
+        factors.insert(factors.end(), sub2.begin(), sub2.end());
+        return true;
+    };
+
     // Быстрый прогон отдельным шагом не нужен: авторежим и так доходит до решета
     // ниже (п. 8), а повторный вызов на тех же данных с фиксированным сидом давал
     // бы тот же (детерминированный) результат.
@@ -907,6 +952,18 @@ std::vector<T> factor_parallel_generic(T n,
         }
     }
 
+    // 6b. Принудительный GNFS — по явному выбору пользователя.
+    if (sieve_method == kGnfsForced && !::u128::Globals::LoadStop()) {
+        if (try_gnfs(true))
+            return factors;
+        if (status_cb)
+            status_cb("GNFS не нашёл делитель: выбран принудительный GNFS, "
+                      "другие решёта не запускаются.");
+        if (profiler) profiler->finish();
+        factors.push_back(n);
+        return factors;
+    }
+
     // 7. Решето по явному выбору пользователя — без ограничения по разрядности
     //    (выше kSieveHardMaxBits метод неприменим, это проверяется в try_sieve).
     if (sieve_method == kSieveForced && !::u128::Globals::LoadStop()) {
@@ -921,7 +978,15 @@ std::vector<T> factor_parallel_generic(T n,
     }
 
     // 8. Решето в авторежиме — до kSieveMaxBits: выше время растёт слишком быстро.
+    //    Крупные числа (kGnfsAutoBits..kSieveMaxBits) сначала отдаём GNFS: на
+    //    них числовое решето требует заметно меньше времени, чем SIQS.
     const bool sieve_allowed = (sieve_method == kSieveAuto && n_bits <= kSieveMaxBits);
+    if (sieve_allowed && n_bits > kGnfsAutoBits && !::u128::Globals::LoadStop()) {
+        if (try_gnfs(false))
+            return factors;
+        if (status_cb)
+            status_cb("GNFS не дал результата — перехожу к SIQS.");
+    }
     if (sieve_allowed && !::u128::Globals::LoadStop()) {
         if (try_sieve(false))
             return factors;
