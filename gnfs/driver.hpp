@@ -18,7 +18,9 @@
 //     чтобы элемент prod(a - b*alpha) был квадратом в Z[alpha]. Для реальных
 //     (плотных) зависимостей это не выполняется — не хватает характеров
 //     Широккауэра (Schirokauer maps), которые в матрице не учитываются.
-// Поэтому GNFS пока не выдаёт делитель; в авторежиме он не запускается.
+// Зависимости плотные (тысячи строк), поэтому извлечение корня дорогое:
+// за один заход пробуем несколько одиночных зависимостей и их суммы
+// (характер «квадрата» аддитивен). В авторежиме GNFS не запускается.
 // ---------------------------------------------------------------------------
 
 #include "common.hpp"
@@ -219,7 +221,7 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         const auto t2 = std::chrono::steady_clock::now();
         Gf2Solver solver;
         solver.status_cb = status_cb;
-        LaResult la = solver.solve(std::move(rows), ncols, 64);
+        LaResult la = solver.solve(std::move(rows), ncols, 8);
         stats.la_seconds += secs(t2, std::chrono::steady_clock::now());
         say("GNFS: СЛАУ: зависимостей " + std::to_string(la.deps.size()) + " за "
             + std::to_string(static_cast<u64>(stats.la_seconds)) + " с");
