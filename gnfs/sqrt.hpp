@@ -380,7 +380,7 @@ public:
                                  * std::log2(static_cast<double>(m_p_bound[ai]));
             }
             for (const auto &e : r->lp_alg)
-                norm_bits += e.second * std::log2(static_cast<double>(e.first));
+                norm_bits += e.second * std::log2(static_cast<double>(alg_lp_prime(e.first)));
         }
         if (pairs.empty())
             return std::nullopt;

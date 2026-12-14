@@ -29,11 +29,14 @@
 
 namespace bignum::gnfs {
 
-// LP-идентификатор: младший бит — сторона (0 — рациональная, 1 — алгебраическая).
+// LP-идентификатор: у рациональной стороны — само простое (бит 63 свободен),
+// у алгебраической — ключ идеала (q, s) с установленным старшим битом.
 inline u64 lp_id(u32 value, bool alg)
 {
     return (static_cast<u64>(value) << 1) | (alg ? 1u : 0u);
 }
+
+inline u64 lp_id_alg(u64 key) { return (1ULL << 63) | key; }
 
 inline bool relation_has_odd_lp(const Relation &r)
 {
@@ -55,7 +58,7 @@ inline void relation_odd_lps(const Relation &r, std::vector<u64> &out)
             out.push_back(lp_id(e.first, false));
     for (const auto &e : r.lp_alg)
         if (e.second & 1u)
-            out.push_back(lp_id(e.first, true));
+            out.push_back(lp_id_alg(e.first));
     std::sort(out.begin(), out.end());
 }
 

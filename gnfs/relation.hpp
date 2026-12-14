@@ -16,6 +16,14 @@
 
 namespace bignum::gnfs {
 
+// Столбец большого простого на алгебраической стороне — это ПРОСТОЙ ИДЕАЛ
+// (q, alpha - s), а не просто значение q: над q может лежать несколько
+// идеалов, и склеивать соотношения по одному значению q нельзя (иначе
+// чётности сойдутся, а идеал квадратом не будет). Ключ = q << 32 | s.
+inline u64 alg_lp_key(u32 q, u32 s) { return (static_cast<u64>(q) << 32) | s; }
+inline u32 alg_lp_prime(u64 key) { return static_cast<u32>(key >> 32); }
+inline u32 alg_lp_root(u64 key) { return static_cast<u32>(key & 0xFFFFFFFFu); }
+
 struct Relation
 {
     // Рациональная сторона: индекс в RFB, полная степень.
@@ -24,9 +32,10 @@ struct Relation
     // Алгебраическая сторона: индекс в AFB.
     std::vector<u32> alg_idx;
     std::vector<u16> alg_pow;
-    // Большие простые (значение, полная степень) по каждой стороне.
+    // Большие простые (ключ, полная степень) по каждой стороне: справа —
+    // само простое, слева — ключ идеала alg_lp_key(q, s).
     std::vector<std::pair<u32, u16>> lp_rat;
-    std::vector<std::pair<u32, u16>> lp_alg;
+    std::vector<std::pair<u64, u16>> lp_alg;
     // Все исходные пары (a,b) произведения.
     std::vector<std::pair<i64, u32>> ab;
 
@@ -85,9 +94,7 @@ inline Relation merge_relations(const Relation &A, const Relation &B)
     merge_pairs(A.rat_idx, A.rat_pow, B.rat_idx, B.rat_pow, R.rat_idx, R.rat_pow);
     merge_pairs(A.alg_idx, A.alg_pow, B.alg_idx, B.alg_pow, R.alg_idx, R.alg_pow);
 
-    auto merge_lp = [](const std::vector<std::pair<u32, u16>> &a,
-                       const std::vector<std::pair<u32, u16>> &b,
-                       std::vector<std::pair<u32, u16>> &out) {
+    auto merge_lp = [](const auto &a, const auto &b, auto &out) {
         out.clear();
         size_t i = 0, j = 0;
         while (i < a.size() && j < b.size()) {

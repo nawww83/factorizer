@@ -320,6 +320,34 @@ private:
         return true;
     }
 
+    // Алгебраическая сторона: остаток разбивается так же, но столбцом служит
+    // идеал (q, s), s = a * b^{-1} (mod q) — пара (q, s) несёт информацию о
+    // том, над каким корнем f лежит идеал.
+    bool finish_alg_cofactor(u64 rem, u64 lp, i64 a, u32 b,
+                             std::vector<std::pair<u64, u16>> &out) const
+    {
+        out.clear();
+        std::vector<std::pair<u32, u16>> plain;
+        if (!finish_cofactor(rem, lp, plain))
+            return false;
+        const u64 a_mod_q_base = static_cast<u64>(a < 0 ? -static_cast<u64>(a) : static_cast<u64>(a));
+        for (const auto &e : plain) {
+            const u32 q = e.first;
+            const u32 bb = b % q;
+            if (bb == 0)
+                return false; // q | b: тогда q | a, пары с gcd>1 отбрасываются выше
+            u64 am = a_mod_q_base % q;
+            if (a < 0 && am != 0)
+                am = q - am;
+            const u32 inv = static_cast<u32>(inv_mod64(bb, q));
+            const u32 s = static_cast<u32>(am * inv % q);
+            out.push_back({alg_lp_key(q, s), e.second});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const auto &x, const auto &y) { return x.first < y.first; });
+        return true;
+    }
+
     // --- нормы --------------------------------------------------------------
 
     bool rational_norm(i64 a, u32 b, unsigned __int128 &out, bool &neg) const
@@ -443,7 +471,7 @@ private:
         }
         if (!rem256.fits_u64())
             return false; // остаток заведомо больше lp^2
-        if (!finish_cofactor(rem256.low64(), m_params.lp_alg, out.lp_alg))
+        if (!finish_alg_cofactor(rem256.low64(), m_params.lp_alg, a, b, out.lp_alg))
             return false;
 
         out.ab.push_back({a, b});
