@@ -26,6 +26,7 @@
 #include <complex>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -757,6 +758,10 @@ struct PolyModel
     // вложении.
     std::vector<long double> real_roots;
     double alpha = 0.0; // alpha(f) Альберта—Мёрфи (диагностика и выбор)
+    // Перекос области решета: A = skew * B. Для base-m полиномов обычно
+    // близок к единице, при сильной асимметрии коэффициентов растёт.
+    double skew = 1.0;
+    bool non_monic() const { return coeffs.size() > 1 && coeffs.back() != T(1); }
 };
 
 // Значение однородного полинома F(a,b) = sum c_i a^i b^(d-i).
@@ -792,8 +797,11 @@ inline T eval_homogeneous(const std::vector<T> &coeffs, int64_t a, uint32_t b, b
 // простыми. Если f имеет много корней по модулю p, значения чаще делятся на p,
 // «хвостовая» часть нормы меньше и гладких значений больше. Формула
 //   alpha(f) = sum_{p<=pmax} (1/(p-1) - n_p*p/(p^2-1)) * ln p,
-// где n_p — число корней f по модулю p (прямой перебор). Отрицательная alpha
-// означает, что полином лучше среднего.
+// где n_p — число корней однородного F(a,b) на P^1(F_p): корни f по модулю p
+// плюс проективный корень (a:b) = (1:0), если p | c_d. Именно проективные
+// корни делают неунитарные полиномы выгодными: для p = 2, 3, 5 они дают
+// заметный отрицательный вклад. Отрицательная alpha означает, что полином
+// лучше среднего.
 template <typename T>
 inline double poly_alpha(const std::vector<T> &coeffs, u32 pmax = 64)
 {
@@ -818,11 +826,77 @@ inline double poly_alpha(const std::vector<T> &coeffs, u32 pmax = 64)
             if (v == 0)
                 ++roots;
         }
+        // Проективный корень (1:0): F = c_d при b = 0, поэтому он есть ровно
+        // при p | c_d.
+        if (cm.back() == 0)
+            ++roots;
         const double pd = static_cast<double>(p);
         alpha += (1.0 / (pd - 1.0) - static_cast<double>(roots) * pd / (pd * pd - 1.0))
                  * std::log(pd);
     }
     return alpha;
+}
+
+// Средний log2|F(a,b)| по области решета |a| <= A, b <= B (A = skew*B).
+// Точки берутся детерминированной стратифицированной сеткой, оба знака a:
+// именно средний размер нормы (а не граничный максимум) определяет долю
+// гладких значений. alpha(f) добавляется к метрике отдельно.
+template <typename T>
+inline double sample_norm_bits(const std::vector<T> &coeffs, double skew, u32 sample_scale)
+{
+    const double B = std::ldexp(1.0, static_cast<int>(sample_scale));
+    const double A = skew * B;
+    constexpr int kSamples = 96;
+    double sum = 0.0;
+    for (int t = 0; t < kSamples; ++t) {
+        const double fb =
+            static_cast<double>((static_cast<u64>(t) * 2654435761ull) % 997ull) / 997.0;
+        const double fa =
+            static_cast<double>((static_cast<u64>(t) * 40503ull) % 991ull) / 991.0;
+        const int64_t b = 1 + static_cast<int64_t>(fb * (B - 1.0));
+        int64_t a = static_cast<int64_t>((2.0 * fa - 1.0) * A);
+        if (a == 0)
+            a = 1;
+        bool neg = false;
+        const T v = eval_homogeneous(coeffs, a, static_cast<uint32_t>(b), neg);
+        sum += static_cast<double>(v.bit_width());
+    }
+    return sum / kSamples;
+}
+
+// Оптимальный перекос области A/B: минимизирует максимум |c_i| s^i (вклад
+// каждого члена нормы при |a| ~ s*|b|). Стандартная формула
+// s = (c_0/c_d)^(1/d) предполагает «типичные» c_i; для base-m полинома все
+// промежуточные коэффициенты ~m, и optimum оказывается ≈1. Сетка по s
+// логарифмическая, шаг 2^(1/16), диапазон [1, cap].
+template <typename T>
+inline double optimal_skew(const std::vector<T> &coeffs, double cap = 64.0)
+{
+    const size_t n = coeffs.size();
+    std::vector<long double> lc(n);
+    for (size_t i = 0; i < n; ++i) {
+        long double v = to_long_double_u(coeffs[i]);
+        if (v < 0)
+            v = -v;
+        lc[i] = std::log(v + 1e-300L);
+    }
+    double best = 1.0;
+    long double best_val = 1e300L;
+    const int steps = static_cast<int>(std::lround(std::log2(cap) * 16.0));
+    for (int t = 0; t <= steps; ++t) {
+        const long double s = std::exp2(static_cast<long double>(t) / 16.0L);
+        long double mx = -1e300L;
+        for (size_t i = 0; i < n; ++i) {
+            const long double v = lc[i] + static_cast<long double>(i) * std::log(s);
+            if (v > mx)
+                mx = v;
+        }
+        if (mx < best_val) {
+            best_val = mx;
+            best = static_cast<double>(s);
+        }
+    }
+    return std::clamp(best, 1.0, cap);
 }
 
 template <typename T>
@@ -833,85 +907,107 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     best.d = d;
     bool found = false;
     double best_score = 1e300;
+    const u32 dd = static_cast<u32>(std::max(1, d));
 
-    const T m_hi = integer_root(n, static_cast<u32>(d));
-    // c_d = floor(n/m^d) == 1 требует m^d <= n < 2 m^d, т.е.
-    // m >= (n/2)^(1/d). Берём с запасом вниз.
-    T n_half = ::bignum::ops::div_q(n, T(2));
-    T m_lo = integer_root(n_half, static_cast<u32>(d));
-    if (m_lo >= m_hi)
-        m_lo = (m_hi > T(4)) ? m_hi - T(m_hi / T(16)) : T(2);
+    // Унитарные base-m полиномы. Большой перебор по m важен: alpha(f)
+    // определяется корнями по малым простым и на редких m уходит ниже -1.
+    // Неунитарные c_d (2,4,6,...) в решете работают и дают ещё более
+    // отрицательную alpha, но извлечение корня требует порядка Z[alpha]:
+    // a - b*alpha при неунитарном f не алгебраическое целое (Z[alpha] не
+    // порядок), и корень по идеалам не сходится. Поэтому по умолчанию они
+    // выключены; список можно задать через GNFS_POLY_LEADS (например "1:6").
+    std::vector<u64> leads = {1};
+    if (const char *e = std::getenv("GNFS_POLY_LEADS")) {
+        leads.clear();
+        const char *p = e;
+        while (*p) {
+            char *end = nullptr;
+            const u64 v = std::strtoull(p, &end, 10);
+            if (end == p)
+                break;
+            leads.push_back(v);
+            p = end;
+            while (*p == ':' || *p == ',')
+                ++p;
+        }
+        if (leads.empty())
+            leads.push_back(1);
+    }
+    const int kPerLead = [] {
+        if (const char *e = std::getenv("GNFS_POLY_CAND"))
+            return std::max(1, std::atoi(e));
+        return 16384;
+    }();
 
-    // 64 кандидатов было мало: шаг по m получался ~m/64, и хорошие полиномы с
-    // отрицательной alpha проскакивали. 256 — тот же порядок работы (оценка
-    // норм ~ мс), но перебор плотнее.
-    constexpr int kCandidates = 256;
-    const T step = (m_hi > m_lo)
-                       ? ::bignum::ops::div_q(m_hi - m_lo, T(kCandidates > 1 ? kCandidates - 1 : 1))
-                       : T(0);
-
-    for (int c = 0; c < kCandidates; ++c) {
+    for (u64 lead : leads) {
         if (stop_requested())
             break;
-        T m = (step.is_zero()) ? m_hi : (m_lo + step * T(static_cast<u64>(c)));
-        if (m <= T(2))
-            continue;
+        // m: lead*m^d <= n < (lead+1)*m^d.
+        T m_hi = integer_root(::bignum::ops::div_q(n, T(lead)), dd);
+        T m_lo = integer_root(::bignum::ops::div_q(n, T(lead + 1)), dd);
+        m_lo = m_lo + T(1);
+        if (m_lo > m_hi)
+            m_lo = m_hi;
+        const T step =
+            (m_hi > m_lo)
+                ? ::bignum::ops::div_q(m_hi - m_lo, T(kPerLead > 1 ? kPerLead - 1 : 1))
+                : T(0);
 
-        // Цифры n по основанию m (младшие сначала).
-        std::vector<T> coeffs;
-        coeffs.reserve(d + 1);
-        T temp = n;
-        for (int i = 0; i < d; ++i) {
-            T q = ::bignum::ops::div_q(temp, m);
-            T r = temp - q * m;
-            coeffs.push_back(r);
-            temp = q;
-        }
-        coeffs.push_back(temp);
-        if (coeffs.back() != T(1))
-            continue; // неунитарный полином не подходит
+        for (int c = 0; c < kPerLead; ++c) {
+            if (stop_requested())
+                break;
+            T m = step.is_zero() ? m_hi : (m_lo + step * T(static_cast<u64>(c)));
+            if (m <= T(2))
+                continue;
 
-        // Оценка размера норм: средний log2 |F(a,b)| в нескольких точках
-        // области решета. Чем меньше — тем лучше полином.
-        double score = 0.0;
-        int cnt = 0;
-        for (int t = 0; t < 12; ++t) {
-            const int64_t a = static_cast<int64_t>((1ull << (sample_scale - 1))
-                                                   + (static_cast<u64>(t) * 2654435761ull
-                                                      % (1ull << sample_scale)));
-            const uint32_t b = static_cast<uint32_t>(1 + (static_cast<u64>(t) * 40503ull
-                                                          % (1ull << sample_scale)));
-            bool neg = false;
-            T v = eval_homogeneous(coeffs, (t & 1) ? -a : a, b, neg);
-            score += static_cast<double>(v.bit_width());
-            ++cnt;
-        }
-        score /= std::max(1, cnt);
+            // Цифры n по основанию m (младшие сначала).
+            std::vector<T> coeffs;
+            coeffs.reserve(d + 1);
+            T temp = n;
+            for (int i = 0; i < d; ++i) {
+                T q = ::bignum::ops::div_q(temp, m);
+                T r = temp - q * m;
+                coeffs.push_back(r);
+                temp = q;
+            }
+            coeffs.push_back(temp);
+            if (coeffs.back() != T(lead))
+                continue; // окно m не попало в этот старший коэффициент
 
-        // Комбинированная метрика: средний размер норм (биты) + поправка
-        // Альберта—Мёрфи (ната -> биты). alpha < 0 улучшает оценку.
-        const double alpha = poly_alpha(coeffs, 64);
-        score += alpha / std::numbers::ln2;
-
-        // Лёгкий штрих за меньший старший коэффициент (m ближе к m_hi).
-        if (score < best_score) {
-            best_score = score;
-            best.d = d;
-            best.m = m;
-            best.coeffs = std::move(coeffs);
-            best.alpha = alpha;
-            found = true;
+            // alpha(f) от перекоса не зависит; перекос выбираем по минимуму
+            // максимального члена нормы.
+            const double alpha = poly_alpha(coeffs, 64);
+            double best_skew = optimal_skew(coeffs);
+            double forced_skew = 0.0;
+            if (const char *e = std::getenv("GNFS_SKEW"))
+                forced_skew = std::atof(e);
+            if (forced_skew > 0.0)
+                best_skew = forced_skew;
+            const double best_bits = sample_norm_bits(coeffs, best_skew, sample_scale);
+            const double score = best_bits + alpha / std::numbers::ln2;
+            if (score < best_score) {
+                best_score = score;
+                best.d = d;
+                best.m = m;
+                best.coeffs = std::move(coeffs);
+                best.alpha = alpha;
+                best.skew = best_skew;
+                found = true;
+            }
         }
     }
     if (!found)
         return best;
     best.real_roots = real_roots_ld(best.coeffs);
     if (status_cb) {
-        std::string s = "GNFS: полином d=" + std::to_string(d) + ", m="
-                        + best.m.toString() + " (" + std::to_string(best.m.bit_width())
-                        + " бит), коэф.:";
-        for (const auto &c : best.coeffs)
-            s += " " + std::to_string(c.bit_width());
+        std::string s = "GNFS: полином d=" + std::to_string(d) + ", c_d="
+                        + best.coeffs.back().toString() + ", m=" + best.m.toString()
+                        + " (" + std::to_string(best.m.bit_width()) + " бит), alpha="
+                        + std::to_string(static_cast<int>(best.alpha * 100) / 100.0)
+                        + ", skew=" + std::to_string(static_cast<int>(best.skew * 100) / 100.0)
+                        + ", коэф.:";
+        for (const auto &co : best.coeffs)
+            s += " " + std::to_string(co.bit_width());
         status_cb(s);
     }
     return best;
@@ -952,6 +1048,27 @@ struct AFBEntry
     u32 r;
     u16 logp;
 };
+
+// Сентинел «проективного» корня: для неунитарного полинома (p | c_d) все пары
+// с b = 0 (mod p) делятся на p: F(a,b) = c_d*a^d (mod p). В решете такая
+// запись означает условие p | b, а не a = b*r (mod p).
+inline constexpr u32 kProjectiveRoot = 0xFFFFFFFFu;
+
+// Точный квадрат? Для неунитарных полиномов нужен лишний столбец чётности:
+// норма a - b*alpha равна F(a,b)/c_d, и произведение по зависимости обязано
+// быть квадратом. Он квадратный, только если число строк чётно (c_d^k —
+// квадрат при чётном k). Один общий столбец, включённый во все строки, и
+// обеспечивает эту чётность.
+inline bool is_square_u64(u64 v)
+{
+    if (v == 0)
+        return true;
+    u64 r = static_cast<u64>(std::sqrt(static_cast<double>(v)));
+    for (u64 x = (r > 2 ? r - 2 : 0); x <= r + 2; ++x)
+        if (x * x == v)
+            return true;
+    return false;
+}
 
 // Степень малого простого p^k <= bound. Решето участвует только первыми
 // степенями, поэтому у гладкого числа с 2^10 * 3^6 * 5^4 в логарифм попадает
@@ -1029,6 +1146,9 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
                         cm[i] = static_cast<u32>(::bignum::ops::rem_u32(model.coeffs[i], p));
                     std::vector<u32> roots = poly_roots_mod_p(cm, p);
                     const u16 lp = fixed_log2(p);
+                    // Проективный корень при p | c_d (неунитарный полином).
+                    if (cm.back() == 0)
+                        roots.push_back(kProjectiveRoot);
                     for (u32 r : roots)
                         local[t].push_back({p, r, lp});
                     found.fetch_add(roots.size(), std::memory_order_relaxed);
@@ -1075,6 +1195,8 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
     for (u32 i = 0; i < fb.alg.size() && fb.alg[i].p <= kPPBound; ++i) {
         const u32 p = fb.alg[i].p;
         const u32 r0 = fb.alg[i].r;
+        if (r0 == kProjectiveRoot)
+            continue; // проективный корень: степени p не поднимаем
         // f'(r0) mod p: при 0 корень кратный, поднимать нельзя.
         u64 dv = 0;
         for (size_t k = ncoef; k-- > 1;) {

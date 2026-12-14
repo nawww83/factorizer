@@ -20,6 +20,8 @@
 #include "common.hpp"
 #include "relation.hpp"
 
+#include <cassert>
+
 namespace bignum::gnfs {
 
 using RadixQ = std::vector<u32>;
@@ -525,6 +527,74 @@ inline RadixQ rq_extend_sign(RadixQ v, size_t k_out, u32 q)
     return v;
 }
 
+// Умножение цифрового числа на скаляр c < q (с переносом).
+inline RadixQ rq_mul_scalar(const RadixQ &a, u32 c, u32 q, size_t K)
+{
+    RadixQ r(K, 0);
+    u64 carry = 0;
+    for (size_t i = 0; i < K; ++i) {
+        const u64 t = (i < a.size() ? static_cast<u64>(a[i]) * c : 0) + carry;
+        r[i] = static_cast<u32>(t % q);
+        carry = t / q;
+    }
+    return r;
+}
+
+// Возведение скаляра в степень по модулю q^K (двоичное): нужно для множителя
+// c_d^{2L}, который убирает знаменатели у корня при неунитарном f.
+inline RadixQ rq_pow_scalar(u32 a, size_t e, u32 q, size_t K)
+{
+    RadixQ base(K, 0);
+    base[0] = a % q;
+    RadixQ res(K, 0);
+    res[0] = 1 % q;
+    while (e > 0) {
+        if (e & 1u)
+            res = rq_mul(res, base, q, K);
+        e >>= 1;
+        if (e > 0)
+            base = rq_mul(base, base, q, K);
+    }
+    return res;
+}
+
+// Показатель L, на который надо домножить ОБЕ стороны (X и корень),
+// чтобы корень стал целым в базисе 1, alpha, ..., alpha^{d-1}.
+//
+// Для неунитарного f = c_d x^d + ... кольцо Z[alpha] не порядок, и
+// beta = c_d*alpha — уже целое алгебраическое (Z[beta] — порядок в K).
+// Элемент eta = sqrt(g'(beta)^2 * prod(c_d a_i - b_i beta)) лежит в Z[beta],
+// где g(y) = c_d^{d-1} f(y/c_d) — унитарный минимальный полином beta.
+// Пересчёт даёт g'(beta) = c_d^{d-2} f'(alpha) и произведение
+// prod(c_d a_i - b_i beta) = c_d^{P} prod(a_i - b_i alpha) (P — число пар),
+// поэтому gamma = sqrt(f'(alpha)^2 prod(a_i - b_i alpha)) связан с eta как
+//   eta = c_d^{d-2+P/2} * gamma,
+// то есть c_d^L * gamma лежит в Z[beta] ⊂ Z[alpha] при L >= P/2+d-2.
+// P чётно (столбец lc_parity в матрице), берём L = k+d-1, k = P/2.
+inline size_t lc_scale_exp(size_t pairs, size_t d)
+{
+    return (pairs + 1) / 2 + d - 1;
+}
+
+// Обратный к скаляру a по модулю q^K: x = a^{-1} (mod q^K). Нужен, чтобы
+// привести неунитарный полином к моническому виду (см. compute_sqrt).
+inline RadixQ rq_inv_scalar(u32 a, u32 q, size_t K)
+{
+    RadixQ x(1, static_cast<u32>(inv_mod64(a % q, q)));
+    size_t cur = 1;
+    while (cur < K) {
+        const size_t nk = std::min(cur * 2, K);
+        x.resize(nk, 0);
+        const RadixQ ax = rq_mul_scalar(x, a, q, nk);
+        RadixQ two(nk, 0);
+        two[0] = 2;
+        const RadixQ t = rq_sub(two, ax, q, nk);
+        x = rq_mul(x, t, q, nk);
+        cur = nk;
+    }
+    return x;
+}
+
 inline std::vector<RadixQ> poly_mul_radix_q(const std::vector<RadixQ> &A,
                                             const std::vector<RadixQ> &B,
                                             const std::vector<RadixQ> &f_rq, u32 q, size_t K,
@@ -621,6 +691,19 @@ public:
             ::bignum::ops::mult_mod(x, v, m_n);
         }
         T out = x;
+        // Неунитарный f: корень (алгебраическая сторона) домножен в lift_root
+        // на c_d^L, поэтому X надо домножить на ту же величину — иначе gcd(X-Y)
+        // не сработает. L считается так же, как в lift_root (см. lc_scale_exp).
+        const u32 cd = static_cast<u32>(m_coeffs[static_cast<size_t>(m_d)].word(0));
+        if (cd != 1 && cd != 0) {
+            size_t pairs = 0;
+            for (const Relation *r : rels)
+                pairs += r->ab.size();
+            const size_t lexp = lc_scale_exp(pairs, static_cast<size_t>(m_d));
+            T sc(static_cast<u64>(cd));
+            ::bignum::ops::int_power_mod(sc, T(static_cast<u64>(lexp)), m_n);
+            ::bignum::ops::mult_mod(out, sc, m_n);
+        }
         ::bignum::ops::mult_mod(out, m_deriv_m, m_n);
         return out;
     }
@@ -674,10 +757,22 @@ private:
             if (!is_p)
                 continue;
             bool ok = true;
-            for (size_t i = 0; i <= d; ++i) {
+            for (size_t i = 0; i <= d; ++i)
                 f_mod_q[i] = ::bignum::ops::rem_u32(m_coeffs[i], cand);
-                if (i == d && f_mod_q[i] != 1)
-                    ok = false;
+            // Полином может быть неунитарным (c_d > 1). Для арифметики в
+            // F_q[x]/(f) приводим его к моническому виду делением на c_d:
+            // корни и поле от этого не меняются, а все вычисления ниже
+            // (poly_mul_mod_q и т.п.) предполагают f_monic[d] == 1.
+            if (f_mod_q[d] == 0 || std::gcd(static_cast<u64>(f_mod_q[d]),
+                                            static_cast<u64>(cand))
+                                       != 1)
+                ok = false;
+            if (ok) {
+                const u32 inv_lead = static_cast<u32>(
+                    inv_mod64(static_cast<u64>(f_mod_q[d]), static_cast<u64>(cand)));
+                for (size_t i = 0; i <= d; ++i)
+                    f_mod_q[i] = static_cast<u32>(
+                        static_cast<u64>(f_mod_q[i]) * inv_lead % cand);
             }
             if (!ok)
                 continue;
@@ -697,9 +792,12 @@ private:
         }
 
         // --- f'(x)^2 * prod(a - b*x) в F_q ---
+        // Производная — от ИСХОДНОГО f (не от монической нормировки):
+        // рациональная сторона X тоже содержит f'(m). Поле — F_q[x]/(f_monic).
         std::vector<u32> f_deriv_q(d, 0);
         for (size_t i = 1; i <= d; ++i)
-            f_deriv_q[i - 1] = static_cast<u32>((1ULL * i * f_mod_q[i]) % q);
+            f_deriv_q[i - 1] = static_cast<u32>(
+                (1ULL * i * ::bignum::ops::rem_u32(m_coeffs[i], q)) % q);
         std::vector<u32> prod_q = poly_mul_mod_q(f_deriv_q, f_deriv_q, f_mod_q, q);
         for (const auto &ab : pairs) {
             std::vector<u32> lin(d, 0);
@@ -710,6 +808,28 @@ private:
             lin[0] = static_cast<u32>(a_m);
             lin[1] = (b_m == 0) ? 0 : (q - b_m);
             prod_q = poly_mul_mod_q(prod_q, lin, f_mod_q, q);
+        }
+        // Неунитарный f: подкоренное домножается на c_d^{2L} и в lift_root,
+        // поэтому начальное S = 1/sqrt(P) должно считаться уже от
+        // масштабированного P (иначе инвариант Ньютона не выполняется).
+        {
+            const u32 cd = static_cast<u32>(m_coeffs[static_cast<size_t>(d)].word(0));
+            if (cd > 1) {
+                const size_t lexp = lc_scale_exp(pairs.size(), static_cast<size_t>(d));
+                u64 sc = 1;
+                u64 base = cd % q;
+                size_t e = 2 * lexp;
+                while (e > 0) {
+                    if (e & 1u)
+                        sc = sc * base % q;
+                    base = base * base % q;
+                    e >>= 1;
+                }
+                const u32 sc32 = static_cast<u32>(sc);
+                if (sc32 != 1)
+                    for (auto &c : prod_q)
+                        c = static_cast<u32>(1ULL * c * sc32 % q);
+            }
         }
 
         U128 q_pow(1);
@@ -858,6 +978,16 @@ private:
             pair_bits += std::log2(static_cast<double>(v) + 1.0);
         }
         u64 need_bits = static_cast<u64>(0.52 * pair_bits) + 1024;
+        // Неунитарный f: корень домножается на c_d^L (см. lc_scale_exp), т.е.
+        // его размер растёт на L*log2(c_d) бит. Оценку надо увеличить, иначе
+        // root_fits не выполнится и точность начнёт удваиваться впустую.
+        {
+            const u32 cd_u = static_cast<u32>(m_coeffs[static_cast<size_t>(d)].word(0));
+            if (cd_u > 1)
+                need_bits += static_cast<u64>(lc_scale_exp(pairs.size(), static_cast<size_t>(d))
+                                              * std::log2(static_cast<double>(cd_u)))
+                             + 64;
+        }
         const size_t q_bits = static_cast<size_t>(std::bit_width(q - 1));
         auto digits_for_bits = [&](u64 bits) -> size_t {
             return static_cast<size_t>((bits + q_bits - 1) / q_bits) + 4;
@@ -865,20 +995,36 @@ private:
 
         auto lift_root = [&](size_t K, std::vector<RadixQ> &f_out, std::vector<RadixQ> &prod_out,
                              std::vector<RadixQ> &sqrt_out) -> bool {
+            // Полином приведения должен быть МОНИЧЕСКИМ: poly_mul_radix_q
+            // убирает старший член вычитанием lead*f[j] (j < d), т.е.
+            // предполагает f[d] == 1. Для неунитарного f делим коэффициенты
+            // на c_d по модулю q^K. Производную при этом берём от исходного
+            // f (как и рациональная сторона X = f'(m)*...).
+            const u32 lead_u32 = static_cast<u32>(m_coeffs[d].word(0));
+            RadixQ inv_lead;
+            if (lead_u32 != 1 && lead_u32 != 0)
+                inv_lead = rq_inv_scalar(lead_u32, q, K);
             f_out.assign(d + 1, RadixQ(K, 0));
-            for (size_t i = 0; i <= d; ++i)
-                f_out[i] = rq_from_T(m_coeffs[i], q, K);
+            for (size_t i = 0; i <= d; ++i) {
+                RadixQ ci = rq_from_T(m_coeffs[i], q, K);
+                if (!inv_lead.empty())
+                    ci = rq_mul(ci, inv_lead, q, K);
+                f_out[i] = std::move(ci);
+            }
+            f_out[d] = RadixQ(K, 0);
+            f_out[d][0] = 1;
 
             std::vector<RadixQ> f_deriv_rq(d, RadixQ(K, 0));
             for (size_t i = 1; i <= d; ++i) {
                 const RadixQ deg_rq = rq_from_signed(static_cast<i64>(i), q, K);
-                f_deriv_rq[i - 1] = rq_mul(f_out[i], deg_rq, q, K);
+                const RadixQ ci = rq_from_T(m_coeffs[i], q, K);
+                f_deriv_rq[i - 1] = rq_mul(ci, deg_rq, q, K);
             }
             if (stop_requested())
                 return false;
             auto f_deriv_sq_rq = poly_mul_radix_q(f_deriv_rq, f_deriv_rq, f_out, q, K, d);
 
-            prod_out = build_product_tree(pairs, f_out, q, K);
+            prod_out = build_product_tree(pairs, f_out, q, K, lead_u32 != 1);
             if (stop_requested())
                 return false;
             for (auto &coeff : prod_out)
@@ -891,40 +1037,80 @@ private:
                 for (size_t i = 0; i < d; ++i)
                     prod_out[i] = rq_sub(zero_rq, prod_out[i], q, K);
             }
+            // Неунитарный f: домножаем ПОДкоренное на c_d^{2L}, чтобы корень
+            // c_d^L * gamma стал целым (см. lc_scale_exp). Рациональная
+            // сторона X домножается на ту же c_d^L в rational_x, поэтому
+            // сравнение X и Y остаётся корректным.
+            if (lead_u32 != 1 && lead_u32 != 0) {
+                const size_t lexp = lc_scale_exp(pairs.size(), static_cast<size_t>(d));
+                const RadixQ scale = rq_pow_scalar(lead_u32, 2 * lexp, q, K);
+                for (size_t i = 0; i < d; ++i)
+                    prod_out[i] = rq_mul(prod_out[i], scale, q, K);
+            }
 
+            // Подъём Гензеля инкрементальным шагом Ньютона. S известно по
+            // модулю q^cur_K; R = 1 - P*S^2 делится на q^cur_K, поэтому
+            // поправка считается по «старшей половине» R и вдвое более
+            // коротким умножением S * R_high:
+            //   S_new = S + q^cur_K * (S * R_high / 2).
+            // Раньше здесь выполнялось (3 - P*S^2)*S/2, т.е. на каждый
+            // коэффициент приходилось ещё по одному полному умножению на
+            // плотное 1/2, а f и P копировались на каждой итерации.
             size_t cur_K = 1;
             std::vector<RadixQ> S(d, RadixQ(1, 0));
             for (size_t i = 0; i < d; ++i)
                 S[i][0] = inv_sqrt_q[i];
-            const u32 inv2_q = (q + 1) / 2;
+            const RadixQ one_rq(1, 1);
+            const RadixQ zero_rq1(1, 0);
 
             while (cur_K < K) {
                 const size_t next_K = std::min(cur_K * 2, K);
-                std::vector<RadixQ> f_cur(d + 1, RadixQ(next_K, 0));
-                for (size_t i = 0; i <= d; ++i)
-                    std::copy_n(f_out[i].begin(), next_K, f_cur[i].begin());
+                const size_t hi_K = next_K - cur_K;
+                // Выше cur_K цифры S произвольны: любой подъём годится для
+                // Ньютона. Нули позволяют rq_mul обрезать длину по факту.
+                for (auto &c : S)
+                    c.resize(next_K, 0);
 
-                std::vector<RadixQ> prod_cur(d, RadixQ(next_K, 0));
+                // f_out и prod_out передаём как есть: rq_mul сам берёт
+                // min(size, K) цифр, поэтому копии f_cur/prod_cur не нужны.
+                auto S2 = poly_mul_radix_q(S, S, f_out, q, next_K, d);
+                auto P_S2 = poly_mul_radix_q(prod_out, S2, f_out, q, next_K, d);
+
+                // R = 1 - P*S^2 (mod q^next_K); берём только цифры начиная с
+                // cur_K — младшие по построению нулевые.
+                std::vector<RadixQ> r_high(d, RadixQ(hi_K, 0));
                 for (size_t i = 0; i < d; ++i) {
-                    std::copy_n(prod_out[i].begin(), next_K, prod_cur[i].begin());
-                    S[i] = rq_extend_sign(std::move(S[i]), next_K, q);
+                    RadixQ r = (i == 0) ? rq_sub(one_rq, P_S2[0], q, next_K)
+                                        : rq_sub(zero_rq1, P_S2[i], q, next_K);
+#ifndef NDEBUG
+                    for (size_t j = 0; j < cur_K; ++j)
+                        assert(r[j] == 0 && "Newton: младшие цифры R не нулевые");
+#endif
+                    for (size_t j = 0; j < hi_K; ++j)
+                        r_high[i][j] = r[cur_K + j];
                 }
-                auto S2 = poly_mul_radix_q(S, S, f_cur, q, next_K, d);
-                auto P_S2 = poly_mul_radix_q(prod_cur, S2, f_cur, q, next_K, d);
-                std::vector<RadixQ> three_minus(d, RadixQ(next_K, 0));
-                RadixQ three_rq(next_K, 0);
-                three_rq[0] = 3;
-                const RadixQ zero_rq(next_K, 0);
-                RadixQ half_rq(next_K, 0);
-                half_rq[0] = inv2_q;
-                for (size_t k = 1; k < next_K; ++k)
-                    half_rq[k] = (q - 1) / 2;
+
+                // delta = S * R_high / 2 (mod q^hi_K). S сейчас длины next_K,
+                // но цифры выше cur_K нулевые, поэтому умножение идёт по
+                // длине cur_K — вдвое короче прежнего.
+                auto delta = poly_mul_radix_q(S, r_high, f_out, q, hi_K, d);
                 for (size_t i = 0; i < d; ++i) {
-                    three_minus[i] = (i == 0) ? rq_sub(three_rq, P_S2[0], q, next_K)
-                                              : rq_sub(zero_rq, P_S2[i], q, next_K);
-                    three_minus[i] = rq_mul(three_minus[i], half_rq, q, next_K);
+                    // Деление на 2 по модулю q^hi_K (q нечётное): добавляем
+                    // q^hi_K при нечётной младшей цифре и делим с переносом.
+                    // Скалярное умножение на (q+1)/2 здесь не годится: это
+                    // 1/2 только по модулю q, а не q^hi_K.
+                    u32 carry = delta[i][0] & 1u;
+                    delta[i][0] = static_cast<u32>((delta[i][0] + carry * q) / 2);
+                    for (size_t j = 1; j < hi_K; ++j) {
+                        const u32 ci = (delta[i][j] + carry) & 1u;
+                        delta[i][j] = static_cast<u32>(
+                            (static_cast<u64>(delta[i][j]) + static_cast<u64>(ci) * q - carry)
+                            / 2);
+                        carry = ci;
+                    }
+                    for (size_t j = 0; j < hi_K; ++j)
+                        S[i][cur_K + j] = delta[i][j];
                 }
-                S = poly_mul_radix_q(S, three_minus, f_cur, q, next_K, d);
                 if (stop_requested())
                     return false;
                 cur_K = next_K;
@@ -947,8 +1133,16 @@ private:
 
         std::vector<RadixQ> f_full, prod_full, sqrt_rq;
         size_t target_K = digits_for_bits(need_bits);
+        // Диагностика: принудительная точность подъёма (замер времени lift_root
+        // при фиксированном K; на штатную работу не влияет).
+        if (const char *ek = std::getenv("GNFS_SQRT_K"))
+            target_K = static_cast<size_t>(std::strtoull(ek, nullptr, 10));
         bool root_ok = false;
-        for (int attempt = 0; attempt < 10 && !root_ok; ++attempt) {
+        // Если корень не «сел» с первой попытки, запас точности наращиваем
+        // умеренно: нечётная зависимость (не квадрат) отсекается дешевле — по
+        // чётности QCB в driver. Десять шагов по 1.6 давали K до 38597 и
+        // десятки секунд на заведомо бесполезный подъём.
+        for (int attempt = 0; attempt < 4 && !root_ok; ++attempt) {
             if (stop_requested())
                 return std::nullopt;
             const auto tl = std::chrono::steady_clock::now();
@@ -958,6 +1152,19 @@ private:
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count();
             root_ok = root_fits(sqrt_rq, target_K);
             if (std::getenv("GNFS_DBG_SQRT")) {
+                // Сколько старших цифр каждого коэффициента уже «сидит» на
+                // знаковом расширении: если элемент не целый, их будет 0-2.
+                {
+                    fprintf(stderr, "DBG sq fit:");
+                    for (const auto &c : sqrt_rq) {
+                        const u32 fill = (c.back() > q / 2) ? (q - 1) : 0;
+                        size_t fd = 0;
+                        while (fd < target_K && c[target_K - 1 - fd] == fill)
+                            ++fd;
+                        fprintf(stderr, " %zu", fd);
+                    }
+                    fprintf(stderr, "\n");
+                }
                 auto sq_full = poly_mul_radix_q(sqrt_rq, sqrt_rq, f_full, q, target_K, d);
                 bool ok_K = true;
                 for (size_t i = 0; i < d && ok_K; ++i)
@@ -1012,7 +1219,8 @@ private:
     }
 
     std::vector<RadixQ> build_product_tree(const std::vector<std::pair<i64, u32>> &pairs,
-                                           const std::vector<RadixQ> &f_rq, u32 q, size_t K) const
+                                           const std::vector<RadixQ> &f_rq, u32 q, size_t K,
+                                           bool non_monic) const
     {
         const size_t d = static_cast<size_t>(m_d);
         const size_t q_bits = static_cast<size_t>(32 - std::countl_zero(q));
@@ -1022,10 +1230,39 @@ private:
             const u64 digits = (bits + q_bits - 1) / q_bits + 4;
             return static_cast<size_t>(std::min<u64>(K, digits));
         };
-        auto extend_node = [&](std::vector<RadixQ> node, size_t k_out) {
-            for (auto &c : node)
+        auto extend_node = [&](const std::vector<RadixQ> &node, size_t k_out) {
+            std::vector<RadixQ> out = node;
+            for (auto &c : out)
                 c = rq_extend_sign(std::move(c), k_out, q);
-            return node;
+            return out;
+        };
+        // «Усажен» ли узел: у каждого коэффициента не меньше двух старших цифр
+        // равны знаковому расширению. Только тогда rq_extend_sign перенесёт
+        // узел на большую точность без искажения. Эвристическая оценка bits
+        // для неунитарного f (коэффициенты приведения c_j/c_d имеют полную
+        // длину q^K) может сильно занижать рост, поэтому проверяем факт.
+        auto fits = [&](const std::vector<RadixQ> &node, size_t k) {
+            for (const auto &c : node) {
+                const u32 fill = (c[k - 1] > q / 2) ? (q - 1) : 0;
+                size_t free_digits = 0;
+                while (free_digits < k && c[k - 1 - free_digits] == fill)
+                    ++free_digits;
+                if (free_digits < 2)
+                    return false;
+            }
+            return true;
+        };
+        // Фактический размер узла в битах (по старшей значащей цифре).
+        auto node_bit_size = [&](const std::vector<RadixQ> &node, size_t k) -> u64 {
+            u64 best = 0;
+            for (const auto &c : node) {
+                const u32 fill = (c[k - 1] > q / 2) ? (q - 1) : 0;
+                size_t sig = k;
+                while (sig > 0 && c[sig - 1] == fill)
+                    --sig;
+                best = std::max<u64>(best, static_cast<u64>(sig) * q_bits);
+            }
+            return best;
         };
 
         std::vector<std::vector<RadixQ>> level;
@@ -1050,11 +1287,23 @@ private:
             next_bits.reserve((level.size() + 1) / 2);
             for (size_t i = 0; i + 1 < level.size(); i += 2) {
                 const u64 bits = node_bits[i] + node_bits[i + 1] + reduce_extra;
-                const size_t k_lvl = digits_for_bits(bits);
-                auto lhs = extend_node(std::move(level[i]), k_lvl);
-                auto rhs = extend_node(std::move(level[i + 1]), k_lvl);
-                next_level.push_back(poly_mul_radix_q(lhs, rhs, f_rq, q, k_lvl, d));
-                next_bits.push_back(bits);
+                // Для неунитарного f коэффициенты приведения c_j/c_d mod q^K
+                // имеют полную длину, поэтому эвристика «биты детей плюс
+                // малое» занижает рост в разы, и подбор точности удвоением
+                // обходится в 1+4+16... раз дороже. В этом случае сразу берём
+                // максимальную точность (один проход вместо серии).
+                size_t k_lvl = non_monic ? K : digits_for_bits(bits);
+                std::vector<RadixQ> node;
+                for (;;) {
+                    auto lhs = extend_node(level[i], k_lvl);
+                    auto rhs = extend_node(level[i + 1], k_lvl);
+                    node = poly_mul_radix_q(lhs, rhs, f_rq, q, k_lvl, d);
+                    if (k_lvl >= K || fits(node, k_lvl))
+                        break;
+                    k_lvl = std::min(K, k_lvl * 2);
+                }
+                next_bits.push_back(node_bit_size(node, k_lvl) + reduce_extra);
+                next_level.push_back(std::move(node));
             }
             if (level.size() & 1) {
                 next_level.push_back(std::move(level.back()));

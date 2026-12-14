@@ -67,22 +67,28 @@ template <typename T>
 inline std::vector<std::vector<u32>> build_matrix(const std::vector<Relation> &rels,
                                                   const FactorBase &fb,
                                                   const std::vector<long double> &real_roots,
-                                                  u32 &ncols_out)
+                                                  u32 &ncols_out, bool lc_parity = false)
 {
     const u32 R = static_cast<u32>(fb.rat.size());
     const u32 A = static_cast<u32>(fb.alg.size());
     const u32 Q = static_cast<u32>(fb.qcb.size());
     const u32 sign_alg = 1 + R;
     // Знаковые характеры действительных вложений: у квадрата в Z[alpha] все
-    // r1 образов положительны, но один из них зависит от остальных (произведение
-    // равно знаку нормы, то есть столбцу sign_alg). Поэтому независимых
-    // столбцов r1 - 1. Без них примерно половина зависимостей даёт не-квадрат
-    // и отбрасывается уже после дорогого извлечения корня.
-    const u32 EMB = real_roots.empty() ? 0u : static_cast<u32>(real_roots.size() - 1);
+    // r1 образов положительны, а их произведение равно знаку нормы (столбец
+    // sign_alg). Формально последний столбец зависим от sign_alg, но при
+    // неунитарном f с большим перекосом коэффициентов Дюран--Кернер может
+    // найти меньше r1 корней, и тогда выбрасывать «лишний» столбец нельзя:
+    // вместе с ним теряется знак потерянного корня. Один лишний столбец из
+    // десятков тысяч ничего не стоит.
+    const u32 EMB = real_roots.empty() ? 0u : static_cast<u32>(real_roots.size());
     const u32 emb_off = 2 + R;
     const u32 afb_off = emb_off + EMB;
     const u32 qcb_off = afb_off + A;
-    ncols_out = qcb_off + Q;
+    // Лишний столбец чётности для неунитарного полинома: норма a-b*alpha
+    // равна F(a,b)/c_d, и произведение по зависимости — квадрат только при
+    // чётном числе строк (c_d^k квадрат при чётном k).
+    const u32 lc_off = qcb_off + Q;
+    ncols_out = lc_off + (lc_parity ? 1u : 0u);
 
     std::vector<std::vector<u32>> rows;
     rows.reserve(rels.size());
@@ -133,11 +139,131 @@ inline std::vector<std::vector<u32>> build_matrix(const std::vector<Relation> &r
             if (bit)
                 cols.push_back(qcb_off + k);
         }
+        // Норма строки фильтра равна (произведение F исходных пар) / c_d^{k},
+        // где k — число исходных пар в строке (Relation::ab). Для квадрата
+        // произведения по зависимости нужно, чтобы суммарное k было чётным.
+        if (lc_parity && (rel.ab.size() & 1u))
+            cols.push_back(lc_off);
         std::sort(cols.begin(), cols.end());
-        cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+        // Свёртка по ЧЁТНОСТИ, а не unique: столбец должен остаться, только
+        // если встречается нечётное число раз. unique оставлял одну копию из
+        // двух и терял чётность — СЛАУ после этого выдавала «зависимости»,
+        // которые не являются квадратами, и извлечение корня срывалось.
+        {
+            size_t w = 0;
+            for (size_t i = 0; i < cols.size();) {
+                size_t j = i;
+                while (j < cols.size() && cols[j] == cols[i])
+                    ++j;
+                if ((j - i) & 1u)
+                    cols[w++] = cols[i];
+                i = j;
+            }
+            cols.resize(w);
+        }
         rows.push_back(std::move(cols));
     }
     return rows;
+}
+
+// Проверка зависимости ДО извлечения корня: чётность показателей по
+// рациональной и алгебраической ФБ, знаки норм и характеры действительных
+// вложений. Сжатие СЛАУ (SGE) иногда возвращает зависимость с «хвостом»
+// нечётных показателей — произведение такой строки не квадрат, корень
+// заведомо не извлечётся, а lift_root на 200 битах стоит минуты. Поэтому
+// дешёвая (несколько десятков тысяч операций) проверка отсеивает такие
+// кандидаты до дорогой стадии. QCB не проверяем: он считается по парам и
+// сам отсекается в algebraic_y (быстрая проверка квадратичности mod q).
+inline bool dep_parity_ok(const std::vector<const Relation *> &dep, const FactorBase &fb,
+                          const std::vector<long double> &real_roots, bool lc_parity = false)
+{
+    // Неунитарный f: произведение по зависимости квадрат только при чётном
+    // числе пар (норма строки = prod F / c_d^{число пар}), а от чётности P
+    // зависит и степень c_d^L, домножающая корень (см. lc_scale_exp).
+    if (lc_parity) {
+        size_t pairs = 0;
+        for (const Relation *r : dep)
+            pairs += r->ab.size();
+        if (pairs & 1u)
+            return false;
+    }
+    const u32 sign_alg = 1 + static_cast<u32>(fb.rat.size());
+    const u32 emb_off = 2 + static_cast<u32>(fb.rat.size());
+    const u32 EMB = real_roots.empty() ? 0u : static_cast<u32>(real_roots.size());
+    std::vector<u32> cols;
+    size_t est = 0;
+    for (const Relation *r : dep)
+        est += r->rat_idx.size() + r->alg_idx.size() + EMB + 2;
+    cols.reserve(est + fb.qcb.size());
+    for (const Relation *r : dep) {
+        if (r->rat_neg)
+            cols.push_back(0);
+        for (size_t i = 0; i < r->rat_idx.size(); ++i)
+            if (r->rat_pow[i] & 1u)
+                cols.push_back(1 + r->rat_idx[i]);
+        if (r->alg_neg)
+            cols.push_back(sign_alg);
+        for (size_t i = 0; i < r->alg_idx.size(); ++i)
+            if (r->alg_pow[i] & 1u)
+                cols.push_back(2 + static_cast<u32>(fb.rat.size()) + EMB + r->alg_idx[i]);
+        for (u32 k = 0; k < EMB; ++k) {
+            const long double root = real_roots[k];
+            bool neg = false;
+            for (const auto &ab : r->ab) {
+                const long double v =
+                    static_cast<long double>(ab.first) - static_cast<long double>(ab.second) * root;
+                if (v < 0.0L)
+                    neg = !neg;
+            }
+            if (neg)
+                cols.push_back(emb_off + k);
+        }
+    }
+    // Характеры QCB: если хотя бы один нетривиален, алгебраическая сторона
+    // заведомо не квадрат, и lift_root не сойдётся ни при какой точности.
+    for (size_t k = 0; k < fb.qcb.size(); ++k) {
+        const u32 q = fb.qcb[k].first;
+        const u32 s = fb.qcb[k].second;
+        bool bit = false;
+        for (const Relation *r : dep) {
+            for (const auto &ab : r->ab) {
+                i64 am = ab.first % static_cast<i64>(q);
+                if (am < 0)
+                    am += static_cast<i64>(q);
+                const u64 bs = static_cast<u64>(ab.second) * s % q;
+                const u64 v = (static_cast<u64>(am) + q - bs) % q;
+                if (legendre_symbol64(v, q) == -1)
+                    bit = !bit;
+            }
+        }
+        if (bit)
+            cols.push_back(emb_off + EMB + static_cast<u32>(fb.alg.size()) + static_cast<u32>(k));
+    }
+    // Большие простые: строка фильтра должна быть сокращена по ним полностью.
+    // Если по какому-то ключу (простое справа, идеал (q,s) слева) суммарный
+    // показатель нечётный, идеал не сократился и произведение не квадрат —
+    // корень заведомо не извлечётся (compute_sqrt вернёт пусто после подъёма).
+    {
+        std::unordered_map<u64, unsigned char> lp;
+        for (const Relation *r : dep) {
+            for (const auto &e : r->lp_rat)
+                lp[static_cast<u64>(e.first)] ^= static_cast<unsigned char>(e.second & 1u);
+            for (const auto &e : r->lp_alg)
+                lp[e.first | (1ull << 63)] ^= static_cast<unsigned char>(e.second & 1u);
+        }
+        for (const auto &kv : lp)
+            if (kv.second)
+                return false;
+    }
+    std::sort(cols.begin(), cols.end());
+    for (size_t i = 0; i + 1 < cols.size();) {
+        if (cols[i] == cols[i + 1]) {
+            i += 2; // пара сокращается
+        } else {
+            return false; // нечётный показатель
+        }
+    }
+    return (cols.size() % 2u) == 0u;
 }
 
 template <typename T>
@@ -158,7 +284,11 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
     };
 
     // --- полином -----------------------------------------------------------
-    const u32 sample_scale = std::max<u32>(6, std::min<u32>(16, bits / (4u * static_cast<u32>(params.d))));
+    // Область для оценки норм должна совпадать с реальной областью решета:
+    // |a|, b ~ params.sieve_A (а не 2^(bits/4d), как было раньше — при таком
+    // масштабе оценка сводилась к шуму младшего коэффициента).
+    const u32 sample_scale =
+        std::clamp<u32>(static_cast<u32>(std::bit_width(params.sieve_A)), 8u, 18u);
     PolyModel<T> model = select_polynomial(n, params.d, sample_scale, status_cb);
     if (model.coeffs.size() != static_cast<size_t>(params.d) + 1) {
         say("GNFS: не удалось подобрать полином");
@@ -179,8 +309,15 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
     const u32 R = static_cast<u32>(fb.rat.size());
     const u32 A = static_cast<u32>(fb.alg.size());
     const u32 Q = static_cast<u32>(fb.qcb.size());
-    const u32 EMB = model.real_roots.empty() ? 0u : static_cast<u32>(model.real_roots.size() - 1);
-    const size_t columns = 2 + R + A + Q + EMB;
+    const u32 EMB =
+        model.real_roots.empty() ? 0u : static_cast<u32>(model.real_roots.size());
+    // Неунитарный полином: нужен столбец чётности числа пар P (см.
+    // build_matrix). Проективные идеалы (p | c_d) в матрицу не пишутся: по
+    // зависимости они дают J^-P, а это квадрат только при чётном P. Условие
+    // включаем при любом c_d != 1 — лишний столбец дешевле, чем потеря
+    // корректности на c_d, являющемся полным квадратом.
+    const bool lc_parity = !(model.coeffs.back() == T(1));
+    const size_t columns = 2 + R + A + Q + EMB + (lc_parity ? 1u : 0u);
     stats.columns = columns;
     const size_t need_rows = columns + columns / 10 + 64;
     say("GNFS: нужно полных строк " + std::to_string(need_rows) + " (столбцов "
@@ -205,18 +342,22 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
     }
 
     // --- решето + фильтрация + СЛАУ, при нехватке строк — ещё решето -------
-    // Область решета должна оставаться «квадратной»: |a| <= A и b <= A.
-    // Нормы F(a,b) растут как b^(d-1) на малых корнях, поэтому при b >> A
-    // доля гладких значений падает на порядок. Начинаем с params.sieve_A и
-    // удваиваем A, как только b догоняет текущую ширину (уже просенные b при
-    // этом не пересматриваются: для каждого b берётся весь отрезок |a| <= A
-    // сразу). Верхняя граница — из памяти: одна полоса W = 2A+1 занимает
-    // 2*(2A+1) u16 и (2A+1) байт на поток.
-    u32 region_a = params.sieve_A;
+    // Область решета: |a| <= A, b <= B с перекосом A/B = skew (модель
+    // полинома). При skew = 1 это прежний квадрат A = B. Площадь области
+    // (и число ячеек на полосу) сохраняем: A растёт как sqrt(skew), B
+    // уменьшается так же.
+    const double skew = (model.skew > 0.0) ? model.skew : 1.0;
+    const double skew_sqrt = std::sqrt(skew);
+    u32 region_scale = params.sieve_A; // масштаб B
+    u32 region_a = static_cast<u32>(
+        std::lround(static_cast<double>(region_scale) * skew_sqrt));
     u32 region_b = 1; // следующее b, которое надо просеять
-    // Максимальная ширина области: W = 2A+1, на поток нужно 2*(2A+1) байт под
-    // логи и (2A+1) байт под отметки; 2^21 при 20 потоках — около 250 МБ.
+    // Максимальная ширина полосы A из памяти: W = 2A+1, на поток нужно
+    // 2*(2A+1) u16 под логи и (2A+1) байт под отметки; 2^21 при 20 потоках —
+    // около 250 МБ.
     const u32 kRegionAMax = 1u << 21;
+    const u32 kRegionScaleMax = std::max<u32>(
+        1u, static_cast<u32>(static_cast<double>(kRegionAMax) / skew_sqrt));
     FilterEngine engine;
 
     // --- специальное решето (включается GNFS_SQ=1) --------------------------
@@ -274,9 +415,12 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             GnfsParams round_params = params;
             round_params.sieve_A = region_a;
             GnfsSieve<T> sieve(n, model, round_params, fb);
-            // Полосу по b держим не шире A: иначе нормы (и время на соотношение)
-            // растут, потому что малые корни дают множители b*r_i.
-            const u32 round_max_b = std::min(max_b, region_a);
+            // Полосу по b держим в согласии с перекосом: B = A / skew. При
+            // больших b нормы растут как b^(d-1) на малых корнях.
+            const u32 round_max_b =
+                std::min(max_b, std::max<u32>(
+                                    1u, static_cast<u32>(std::lround(
+                                            static_cast<double>(region_scale) / skew_sqrt))));
             std::vector<Relation> batch = sieve.run(raw_target, round_max_b, status_cb, region_b);
             const size_t got = batch.size();
             stats.raw_relations += got;
@@ -303,15 +447,18 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
                 + " (+" + std::to_string(gained) + " за порцию)");
 
             if (engine.full_count() < need_rows) {
-                // Полоса по b кончилась -> расширяем область (квадрат A x A).
+                // Полоса по b кончилась -> расширяем область (и A, и B вдвое).
                 if (region_b > round_max_b) {
-                    if (region_a >= kRegionAMax) {
+                    if (region_scale >= kRegionScaleMax) {
                         say("GNFS: решето перестало давать соотношения");
                         break;
                     }
-                    region_a = std::min<u32>(kRegionAMax, region_a * 2);
-                    say("GNFS: область решета расширена до 2^"
+                    region_scale = std::min<u32>(kRegionScaleMax, region_scale * 2);
+                    region_a = static_cast<u32>(
+                        std::lround(static_cast<double>(region_scale) * skew_sqrt));
+                    say("GNFS: область решета расширена до |a| <= 2^"
                         + std::to_string(static_cast<u32>(std::bit_width(region_a)) - 1)
+                        + ", b <= " + std::to_string(region_scale)
                         + " (просено b до " + std::to_string(region_b - 1) + ")");
                     continue;
                 }
@@ -339,7 +486,7 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
 
         // --- матрица и СЛАУ -------------------------------------------------
         u32 ncols = 0;
-        auto rows = build_matrix<T>(full, fb, model.real_roots, ncols);
+        auto rows = build_matrix<T>(full, fb, model.real_roots, ncols, lc_parity);
         if (stop_requested())
             return std::nullopt;
         if (const char *dump = std::getenv("GNFS_DUMP_MATRIX")) {
@@ -462,7 +609,6 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             continue;
         }
 
-        // --- извлечение корней ---------------------------------------------
         // Характер «квадрата» (единица в Z[alpha]) аддитивен: если одиночные
         // зависимости дают не-квадрат с одним и тем же характером, их сумма
         // даёт квадрат. Поэтому после одиночных пробуем пары зависимостей.
@@ -512,6 +658,11 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             }
             if (dep.empty())
                 continue;
+            if (!dep_parity_ok(dep, fb, model.real_roots, lc_parity)) {
+                say("GNFS: корень: кандидат " + std::to_string(k + 1)
+                    + " отброшен (нечётные показатели)");
+                continue;
+            }
             auto x_opt = sqrtc.rational_x(dep);
             auto y_opt = x_opt ? sqrtc.algebraic_y(dep) : std::nullopt;
             stats.sqrt_seconds += secs(t3, std::chrono::steady_clock::now());
@@ -523,6 +674,9 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             ::bignum::ops::square_mod(X2, n);
             ::bignum::ops::square_mod(Y2, n);
             const bool matched = (X2 == Y2);
+            if (std::getenv("GNFS_DBG_SQRT"))
+                std::fprintf(stderr, "DBG dep: rows=%zu matched=%d Xbits=%u Ybits=%u\n", dep.size(),
+                             static_cast<int>(matched), X.bit_width(), Y.bit_width());
 
             T d1 = (X >= Y) ? (X - Y) : (Y - X);
             T g1 = ::bignum::ops::gcd(d1, n);
