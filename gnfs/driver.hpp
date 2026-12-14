@@ -35,6 +35,7 @@
 #include "common.hpp"
 #include "filter.hpp"
 #include "la.hpp"
+#include "lanczos.hpp"
 #include "relation.hpp"
 #include "sieve.hpp"
 #include "sqrt.hpp"
@@ -306,9 +307,49 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
                 + std::to_string(rows.size()));
         }
         const auto t2 = std::chrono::steady_clock::now();
-        Gf2Solver solver;
-        solver.status_cb = status_cb;
-        LaResult la = solver.solve(std::move(rows), ncols, 8);
+        LaResult la;
+        bool solved = false;
+        // Блочный Ланцош: O((nrows/64)*nnz) без плотной матрицы, СЛАУ в ~10 раз
+        // быстрее плотной. Но его зависимости плотнее (≈половина строк), а
+        // извлечение корня растёт квадратично от размера зависимости, поэтому
+        // на нынешних размерах (128–176 бит) итог хуже. Включается явно:
+        // GNFS_LANCZOS=1. Пригоден, когда плотная СЛАУ станет невыносимой
+        // (большие размеры) — при условии ускорения sqrt.
+        if (std::getenv("GNFS_LANCZOS") != nullptr) {
+            const u32 hw = std::thread::hardware_concurrency();
+            const u32 threads = hw ? hw : 1;
+            std::vector<std::vector<u32>> merged;
+            for (int attempt = 0; attempt < 3 && merged.size() < 8; ++attempt) {
+                auto blr = block_lanczos(rows, ncols, 8, threads, status_cb);
+                if (!blr)
+                    continue;
+                for (auto &d : blr->deps) {
+                    if (merged.size() >= 8)
+                        break;
+                    bool dup = false;
+                    for (const auto &e : merged)
+                        if (e == d) {
+                            dup = true;
+                            break;
+                        }
+                    if (!dup)
+                        merged.push_back(std::move(d));
+                }
+            }
+            if (!merged.empty()) {
+                la.deps = std::move(merged);
+                la.rows = rows.size();
+                la.cols = ncols;
+                solved = true;
+                say("GNFS: СЛАУ: блочный Ланцош дал " + std::to_string(la.deps.size())
+                    + " зависимостей");
+            }
+        }
+        if (!solved) {
+            Gf2Solver solver;
+            solver.status_cb = status_cb;
+            la = solver.solve(std::move(rows), ncols, 8);
+        }
         stats.la_seconds += secs(t2, std::chrono::steady_clock::now());
         say("GNFS: СЛАУ: зависимостей " + std::to_string(la.deps.size()) + " за "
             + std::to_string(static_cast<u64>(stats.la_seconds)) + " с");
