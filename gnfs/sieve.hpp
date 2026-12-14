@@ -344,8 +344,12 @@ public:
         for (size_t i = 0; i < model.coeffs.size(); ++i)
             m_coeff_u256[i] = U256::from_low(model.coeffs[i]);
 
-        m_m_u64_fits = model.m.fits_u64();
-        m_m_u64 = m_m_u64_fits ? model.m.to_u64() : 0;
+        m_m_u128_fits = model.m.bit_width() <= 118;
+        m_m_u128 =
+            m_m_u128_fits
+                ? ((static_cast<unsigned __int128>(model.m.word(1)) << 64)
+                   | static_cast<unsigned __int128>(model.m.word(0)))
+                : 0;
         m_m_shift = model.m.bit_width();
         m_lp_rat2 = static_cast<u64>(params.lp_rat) * params.lp_rat;
         m_lp_alg2 = static_cast<u64>(params.lp_alg) * params.lp_alg;
@@ -445,8 +449,11 @@ private:
     long double m_ld_m = 0.0L;
     double m_log2_m = 0.0;
     std::vector<u32> m_rat_m_mod;
-    bool m_m_u64_fits = false;
-    u64 m_m_u64 = 0;
+    // m может не влезать в u64: при 320-400 битах и d = 5…6 это 2^64…2^80.
+    // Рациональная норма |a - b*m| всё равно помещается в 128 бит
+    // (m < 2^118 и b*m < 2^124), поэтому храним m в 128 битах.
+    bool m_m_u128_fits = false;
+    unsigned __int128 m_m_u128 = 0;
     u32 m_m_shift = 0;
     u32 m_a_bits = 0;
     u64 m_lp_rat2 = 0;
@@ -610,18 +617,22 @@ private:
 
     bool rational_norm(i64 a, u32 b, unsigned __int128 &out, bool &neg) const
     {
-        if (!m_m_u64_fits)
+        if (!m_m_u128_fits)
             return false;
         const u32 bm_bits = m_m_shift + static_cast<u32>(std::bit_width(static_cast<u64>(b)));
-        if (bm_bits + 1 >= 126)
+        if (bm_bits + 2 >= 126)
             return false;
-        const unsigned __int128 bm = static_cast<unsigned __int128>(m_m_u64) * b;
-        const __int128 diff = static_cast<__int128>(a) - static_cast<__int128>(bm);
-        if (diff == 0)
-            return false;
-        neg = (diff < 0);
-        out = static_cast<unsigned __int128>(neg ? -diff : diff);
-        return true;
+        const unsigned __int128 bm = m_m_u128 * b;
+        const unsigned __int128 ua =
+            static_cast<unsigned __int128>(a < 0 ? -a : a);
+        if (a >= 0) {
+            neg = ua < bm;
+            out = neg ? (bm - ua) : (ua - bm);
+        } else {
+            neg = true;
+            out = bm + ua;
+        }
+        return out != 0;
     }
 
     void prepare_weights(u32 b, std::vector<U256> &w) const
@@ -1139,7 +1150,7 @@ private:
             // останавливаем, драйвер увеличит факторные базы.
             const u32 b_bits = static_cast<u32>(std::bit_width(b));
             const bool fast_norm =
-                m_m_u64_fits
+                m_m_u128_fits
                 && (m_m_shift + static_cast<u32>(m_d) * std::max(m_a_bits, b_bits) + 2 < 254);
             if (!fast_norm) {
                 m_done.store(true, std::memory_order_relaxed);
