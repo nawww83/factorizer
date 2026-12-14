@@ -64,14 +64,23 @@ inline void collect_relation_pairs(const Relation &r, std::vector<std::pair<i64,
 // Квадратичный характер q для соотношения: XOR по всем двучленам (a,b).
 template <typename T>
 inline std::vector<std::vector<u32>> build_matrix(const std::vector<Relation> &rels,
-                                                  const FactorBase &fb, u32 &ncols_out)
+                                                  const FactorBase &fb,
+                                                  const std::vector<long double> &real_roots,
+                                                  u32 &ncols_out)
 {
     const u32 R = static_cast<u32>(fb.rat.size());
     const u32 A = static_cast<u32>(fb.alg.size());
     const u32 Q = static_cast<u32>(fb.qcb.size());
     const u32 sign_alg = 1 + R;
-    const u32 afb_off = 2 + R;
-    const u32 qcb_off = 2 + R + A;
+    // Знаковые характеры действительных вложений: у квадрата в Z[alpha] все
+    // r1 образов положительны, но один из них зависит от остальных (произведение
+    // равно знаку нормы, то есть столбцу sign_alg). Поэтому независимых
+    // столбцов r1 - 1. Без них примерно половина зависимостей даёт не-квадрат
+    // и отбрасывается уже после дорогого извлечения корня.
+    const u32 EMB = real_roots.empty() ? 0u : static_cast<u32>(real_roots.size() - 1);
+    const u32 emb_off = 2 + R;
+    const u32 afb_off = emb_off + EMB;
+    const u32 qcb_off = afb_off + A;
     ncols_out = qcb_off + Q;
 
     std::vector<std::vector<u32>> rows;
@@ -86,6 +95,18 @@ inline std::vector<std::vector<u32>> build_matrix(const std::vector<Relation> &r
                 cols.push_back(1 + rel.rat_idx[i]);
         if (rel.alg_neg)
             cols.push_back(sign_alg);
+        for (u32 k = 0; k < EMB; ++k) {
+            const long double root = real_roots[k];
+            bool neg = false;
+            for (const auto &ab : rel.ab) {
+                const long double v =
+                    static_cast<long double>(ab.first) - static_cast<long double>(ab.second) * root;
+                if (v < 0.0L)
+                    neg = !neg;
+            }
+            if (neg)
+                cols.push_back(emb_off + k);
+        }
         for (size_t i = 0; i < rel.alg_idx.size(); ++i)
             if (rel.alg_pow[i] & 1u)
                 cols.push_back(afb_off + rel.alg_idx[i]);
@@ -151,7 +172,8 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
     const u32 R = static_cast<u32>(fb.rat.size());
     const u32 A = static_cast<u32>(fb.alg.size());
     const u32 Q = static_cast<u32>(fb.qcb.size());
-    const size_t columns = 2 + R + A + Q;
+    const u32 EMB = model.real_roots.empty() ? 0u : static_cast<u32>(model.real_roots.size() - 1);
+    const size_t columns = 2 + R + A + Q + EMB;
     stats.columns = columns;
     const size_t need_rows = columns + columns / 10 + 64;
     say("GNFS: нужно полных строк " + std::to_string(need_rows) + " (столбцов "
@@ -176,19 +198,37 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
     }
 
     // --- решето + фильтрация + СЛАУ, при нехватке строк — ещё решето -------
-    GnfsSieve<T> sieve(n, model, params, fb);
+    // Область решета должна оставаться «квадратной»: |a| <= A и b <= A.
+    // Нормы F(a,b) растут как b^(d-1) на малых корнях, поэтому при b >> A
+    // доля гладких значений падает на порядок. Начинаем с params.sieve_A и
+    // удваиваем A, как только b догоняет текущую ширину (уже просенные b при
+    // этом не пересматриваются: для каждого b берётся весь отрезок |a| <= A
+    // сразу). Верхняя граница — из памяти: одна полоса W = 2A+1 занимает
+    // 2*(2A+1) u16 и (2A+1) байт на поток.
+    u32 region_a = params.sieve_A;
+    u32 region_b = 1; // следующее b, которое надо просеять
+    // Максимальная ширина области: W = 2A+1, на поток нужно 2*(2A+1) байт под
+    // логи и (2A+1) байт под отметки; 2^21 при 20 потоках — около 250 МБ.
+    const u32 kRegionAMax = 1u << 21;
     FilterEngine engine;
 
     for (int round = 0; round < 40; ++round) {
         if (stop_requested())
             return std::nullopt;
         const auto t0 = std::chrono::steady_clock::now();
-        std::vector<Relation> batch = sieve.run(raw_target, max_b, status_cb);
+        GnfsParams round_params = params;
+        round_params.sieve_A = region_a;
+        GnfsSieve<T> sieve(n, model, round_params, fb);
+        // Полосу по b держим не шире A: иначе нормы (и время на соотношение)
+        // растут, потому что малые корни дают множители b*r_i.
+        const u32 round_max_b = std::min(max_b, region_a);
+        std::vector<Relation> batch = sieve.run(raw_target, round_max_b, status_cb, region_b);
         const size_t got = batch.size();
         stats.raw_relations += got;
         stats.sieve_seconds += secs(t0, std::chrono::steady_clock::now());
         if (stop_requested())
             return std::nullopt;
+        region_b = sieve.last_b() + 1;
         if (got == 0) {
             say("GNFS: решето исчерпано (b до " + std::to_string(sieve.last_b()) + ")");
             break;
@@ -208,6 +248,18 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             + " (+" + std::to_string(gained) + " за порцию)");
 
         if (engine.full_count() < need_rows) {
+            // Полоса по b кончилась -> расширяем область (квадрат A x A).
+            if (region_b > round_max_b) {
+                if (region_a >= kRegionAMax) {
+                    say("GNFS: решето перестало давать соотношения");
+                    break;
+                }
+                region_a = std::min<u32>(kRegionAMax, region_a * 2);
+                say("GNFS: область решета расширена до 2^"
+                    + std::to_string(static_cast<u32>(std::bit_width(region_a)) - 1)
+                    + " (просено b до " + std::to_string(region_b - 1) + ")");
+                continue;
+            }
             if (got < raw_target / 2) {
                 say("GNFS: решето перестало давать соотношения");
                 break;
@@ -226,7 +278,33 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
 
         // --- матрица и СЛАУ -------------------------------------------------
         u32 ncols = 0;
-        auto rows = build_matrix<T>(full, fb, ncols);
+        auto rows = build_matrix<T>(full, fb, model.real_roots, ncols);
+        if (const char *dump = std::getenv("GNFS_DUMP_MATRIX")) {
+            // Отладочный дамп: каждая строка — число столбцов, затем индексы.
+            if (FILE *f = std::fopen(dump, "wb")) {
+                const u32 nr = static_cast<u32>(rows.size());
+                std::fwrite(&nr, 4, 1, f);
+                std::fwrite(&ncols, 4, 1, f);
+                for (const auto &r : rows) {
+                    const u32 n = static_cast<u32>(r.size());
+                    std::fwrite(&n, 4, 1, f);
+                    if (n)
+                        std::fwrite(r.data(), 4, n, f);
+                }
+                std::fclose(f);
+                say("GNFS: матрица выгружена в " + std::string(dump) + " ("
+                    + std::to_string(nr) + " x " + std::to_string(ncols) + ")");
+            }
+        }
+        // Сколько строк вообще имеет непустую историю (диагностика СЛАУ).
+        {
+            size_t zeros = 0;
+            for (const auto &r : rows)
+                if (r.empty())
+                    ++zeros;
+            say("GNFS: СЛАУ: пустых строк " + std::to_string(zeros) + " из "
+                + std::to_string(rows.size()));
+        }
         const auto t2 = std::chrono::steady_clock::now();
         Gf2Solver solver;
         solver.status_cb = status_cb;
@@ -276,6 +354,9 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         for (size_t k = 0; k < candidates.size(); ++k) {
             if (stop_requested())
                 return std::nullopt;
+            say("GNFS: корень: кандидат " + std::to_string(k + 1) + " / "
+                + std::to_string(candidates.size()) + " (" + std::to_string(candidates[k].size())
+                + " строк)");
             const auto t3 = std::chrono::steady_clock::now();
             std::vector<const Relation *> dep;
             dep.reserve(candidates[k].size());

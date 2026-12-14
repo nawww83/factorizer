@@ -22,6 +22,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +62,53 @@ inline void interruptible_sleep(int ms)
 }
 
 // --- 64-битная модулярная арифметика --------------------------------------
+
+// --- Монтгомери для 64-битных модулей -------------------------------------
+//
+// В решете самая горячая операция — разложение кофактора (Поллард-ро) и
+// проверка на простоту кофактора. Оба делают десятки тысяч умножений по
+// модулю; деление 128/64 (`mul_mod64` через __int128 %) стоит ~30-40 тактов
+// и не конвейеризуется. В форме Монтгомери умножение — это умножение 64x64
+// плюс две операции по модулю 2^64, то есть ~5-8 тактов, в 4-5 раз дешевле.
+struct Mont64
+{
+    u64 n = 1;
+    u64 ninv = 0;   // -n^{-1} mod 2^64
+    u64 r2 = 0;     // 2^128 mod n
+
+    Mont64() = default;
+    explicit Mont64(u64 mod) : n(mod)
+    {
+        u64 x = 1;
+        for (int i = 0; i < 6; ++i)
+            x *= 2 - n * x; // x -> n^{-1} mod 2^64
+        ninv = ~x + 1;
+        const unsigned __int128 t = static_cast<unsigned __int128>(1) << 64;
+        const u64 r1 = static_cast<u64>(t % n);
+        r2 = static_cast<u64>(static_cast<unsigned __int128>(r1) * r1 % n);
+    }
+
+    // REDC(T) = T * 2^{-64} mod n для T < n * 2^64.
+    u64 redc(unsigned __int128 t) const
+    {
+        const u64 m = static_cast<u64>(t) * ninv;
+        const unsigned __int128 u =
+            (t + static_cast<unsigned __int128>(m) * n) >> 64;
+        u64 r = static_cast<u64>(u);
+        if (r >= n)
+            r -= n;
+        return r;
+    }
+
+    u64 mul(u64 a, u64 b) const { return redc(static_cast<unsigned __int128>(a) * b); }
+
+    // a -> a * 2^64 mod n
+    u64 to_mont(u64 a) const
+    {
+        return redc(static_cast<unsigned __int128>((a % n)) * r2);
+    }
+};
+
 
 inline u64 mul_mod64(u64 a, u64 b, u64 m)
 {
@@ -129,20 +177,33 @@ inline bool is_prime64(u64 n)
         if (n % p == 0)
             return false;
     }
+    const Mont64 mo(n);
+    // Сравнения идут в форме Монтгомери: 1 -> R, n-1 -> (n-1)R (mod n).
+    const u64 one_m = mo.to_mont(1);
+    const u64 nm1_m = mo.to_mont(n - 1);
     u64 d = n - 1;
     const int r = static_cast<int>(std::countr_zero(d));
     d >>= r;
+    // База 2 отсеивает подавляющее большинство составных одним возведением.
     for (u64 a : {2ULL, 3ULL, 5ULL, 7ULL, 11ULL, 13ULL, 17ULL, 19ULL,
                   23ULL, 29ULL, 31ULL, 37ULL}) {
         if (n <= a)
             break;
-        u64 x = pow_mod64(a, d, n);
-        if (x == 1 || x == n - 1)
+        u64 x = one_m;
+        u64 b = mo.to_mont(a);
+        u64 e = d;
+        while (e) {
+            if (e & 1u)
+                x = mo.mul(x, b);
+            b = mo.mul(b, b);
+            e >>= 1;
+        }
+        if (x == one_m || x == nm1_m)
             continue;
         bool witness = true;
         for (int i = 1; i < r; ++i) {
-            x = mul_mod64(x, x, n);
-            if (x == n - 1) {
+            x = mo.mul(x, x);
+            if (x == nm1_m) {
                 witness = false;
                 break;
             }
@@ -154,29 +215,68 @@ inline bool is_prime64(u64 n)
 }
 
 // Разложение 64-битного числа на два множителя (Брент). 0 — не удалось.
+// Одна база Миллера-Рабина: нужна только чтобы не гонять Полларда-ро по
+// простому кофактору (ро на простом не находит делитель и сжигает бюджет).
+// Сильные псевдопростые по базе 2 сюда попадут, но это лишь потеря выхода
+// (такое число неверным соотношением не станет).
+inline bool is_probable_prime2(u64 n)
+{
+    if ((n & 1) == 0)
+        return n == 2;
+    const Mont64 mo(n);
+    const u64 one = mo.to_mont(1);
+    u64 d = n - 1;
+    const int r = static_cast<int>(std::countr_zero(d));
+    d >>= r;
+    u64 x = one;
+    u64 b = mo.to_mont(2 % n);
+    u64 e = d;
+    while (e) {
+        if (e & 1u)
+            x = mo.mul(x, b);
+        b = mo.mul(b, b);
+        e >>= 1;
+    }
+    const u64 nm1 = mo.to_mont(n - 1);
+    if (x == one || x == nm1)
+        return true;
+    for (int i = 1; i < r; ++i) {
+        x = mo.mul(x, x);
+        if (x == nm1)
+            return true;
+    }
+    return false;
+}
+
 inline u64 brent_split64(u64 n)
 {
     if ((n & 1) == 0)
         return 2;
     if (n % 3 == 0)
         return 3;
+    const Mont64 mo(n);
     static thread_local std::mt19937_64 rng(0x9e3779b97f4a7c15ULL);
     for (int attempt = 0; attempt < 8; ++attempt) {
-        const u64 c = (rng() % (n - 1)) + 1;
-        u64 y = (rng() % (n - 2)) + 2;
+        const u64 c = mo.to_mont((rng() % (n - 1)) + 1);
+        u64 y = mo.to_mont((rng() % (n - 2)) + 2);
         const u64 m = 128;
         u64 g = 1, r = 1, q = 1, x = 0, ys = 0;
         while (g == 1) {
             x = y;
-            for (u64 i = 0; i < r; ++i)
-                y = (mul_mod64(y, y, n) + c) % n;
+            for (u64 i = 0; i < r; ++i) {
+                y = mo.mul(y, y) + c;
+                if (y >= n)
+                    y -= n;
+            }
             u64 k = 0;
             while (k < r && g == 1) {
                 ys = y;
                 const u64 lim = std::min(m, r - k);
                 for (u64 i = 0; i < lim; ++i) {
-                    y = (mul_mod64(y, y, n) + c) % n;
-                    q = mul_mod64(q, x > y ? x - y : y - x, n);
+                    y = mo.mul(y, y) + c;
+                    if (y >= n)
+                        y -= n;
+                    q = mo.mul(q, x > y ? x - y : y - x);
                 }
                 g = std::gcd(q, n);
                 k += m;
@@ -185,7 +285,9 @@ inline u64 brent_split64(u64 n)
         }
         if (g == n) {
             do {
-                ys = (mul_mod64(ys, ys, n) + c) % n;
+                ys = mo.mul(ys, ys) + c;
+                if (ys >= n)
+                    ys -= n;
                 g = std::gcd(x > ys ? x - ys : ys - x, n);
             } while (g == 1);
         }
@@ -439,6 +541,62 @@ inline long double to_long_double_u(const T &v)
     return std::ldexp(static_cast<long double>(top.to_u64()), static_cast<int>(bits) - 64);
 }
 
+// Действительные корни унитарного полинома (Дюран—Кернер в long double).
+// Используются только для знаков вложений, поэтому абсолютной точности не
+// требуется: важно лишь правильно определить знак a - b*alpha_i.
+template <typename T>
+inline std::vector<long double> real_roots_ld(const std::vector<T> &coeffs)
+{
+    std::vector<long double> out;
+    const int d = static_cast<int>(coeffs.size()) - 1;
+    if (d < 1)
+        return out;
+    std::vector<long double> c(static_cast<size_t>(d) + 1, 0.0L);
+    for (int i = 0; i <= d; ++i)
+        c[static_cast<size_t>(i)] = to_long_double_u(coeffs[static_cast<size_t>(i)]);
+    const long double lead = c[static_cast<size_t>(d)];
+    if (!(lead > 0.0L))
+        return out;
+    for (int i = 0; i <= d; ++i)
+        c[static_cast<size_t>(i)] /= lead;
+
+    std::vector<std::complex<long double>> z(static_cast<size_t>(d));
+    std::complex<long double> seed(0.4L, 0.9L), cur(1.0L, 0.0L);
+    for (int i = 0; i < d; ++i) {
+        z[static_cast<size_t>(i)] = cur;
+        cur *= seed;
+    }
+    auto eval = [&](const std::complex<long double> &x) {
+        std::complex<long double> v = c[static_cast<size_t>(d)];
+        for (int i = d - 1; i >= 0; --i)
+            v = v * x + c[static_cast<size_t>(i)];
+        return v;
+    };
+    for (int it = 0; it < 400; ++it) {
+        long double maxd = 0.0L;
+        for (int i = 0; i < d; ++i) {
+            std::complex<long double> den(1.0L, 0.0L);
+            for (int j = 0; j < d; ++j)
+                if (j != i)
+                    den *= (z[static_cast<size_t>(i)] - z[static_cast<size_t>(j)]);
+            if (std::abs(den) < 1e-30L)
+                den = std::complex<long double>(1e-30L, 0.0L);
+            const auto dz = eval(z[static_cast<size_t>(i)]) / den;
+            z[static_cast<size_t>(i)] -= dz;
+            maxd = std::max(maxd, std::abs(dz));
+        }
+        if (maxd < 1e-19L)
+            break;
+    }
+    for (int i = 0; i < d; ++i) {
+        const auto &v = z[static_cast<size_t>(i)];
+        if (std::abs(v.imag()) <= 1e-10L * (1.0L + std::abs(v.real())))
+            out.push_back(v.real());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // --- Параметры GNFS -------------------------------------------------------
 struct GnfsParams
 {
@@ -469,23 +627,37 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_rat = 1u << 19;
         p.lp_alg = 1u << 19;
         p.sieve_A = 1u << 12;
-    } else if (bits <= 150) {
-        // Замеры (128-битное полупростое): лучший выход полных строк при
-        // 2^17/2^18 и lp 2^26 — 94 с на весь конвейер (решето 42, фильтр 15,
-        // СЛАУ 14, корень 19).
+    } else if (bits <= 135) {
+        // 128-битное полупростое: 34 с на весь конвейер
+        // (решето 7.8, фильтр 12.3, СЛАУ 5.0, корень 7.0).
         p.d = 4;
         p.bound_rat = 1u << 17;
         p.bound_alg = 1u << 18;
         p.lp_rat = 1u << 26;
         p.lp_alg = 1u << 26;
-        p.sieve_A = 1u << 14;
-    } else if (bits <= 200) {
+        p.sieve_A = 1u << 15;
+    } else if (bits <= 170) {
+        // 160-битное полупростое: 238 с (решето 74, фильтр 32, СЛАУ 52,
+        // корень 75). Замеры выхода: при 2^18/2^19 и lp 2^25 полных строк
+        // 1484/с на первых полосах; рост АФБ увеличивает и матрицу.
         p.d = 4;
         p.bound_rat = 1u << 18;
         p.bound_alg = 1u << 19;
-        p.lp_rat = 1u << 27;
-        p.lp_alg = 1u << 27;
-        p.sieve_A = 1u << 14;
+        p.lp_rat = 1u << 25;
+        p.lp_alg = 1u << 25;
+        p.sieve_A = 1u << 16;
+    } else if (bits <= 210) {
+        // 176-битное полупростое: 876 с (решето 239, фильтр 72, СЛАУ 267,
+        // корень 289). Замеры выхода в первой полосе A=2^16: 2^19/2^20 и
+        // lp 2^26 дают 1135 полных строк/с при 125 тыс. столбцов; меньшие
+        // базы (2^18/2^19) дают 670/с и требуют на 2-3 полосы больше, что в
+        // сумме дороже, чем выигрыш на матрице.
+        p.d = 4;
+        p.bound_rat = 1u << 19;
+        p.bound_alg = 1u << 20;
+        p.lp_rat = 1u << 26;
+        p.lp_alg = 1u << 26;
+        p.sieve_A = 1u << 16;
     } else if (bits <= 260) {
         p.d = 5;
         p.bound_rat = 1u << 18;
@@ -579,6 +751,10 @@ struct PolyModel
     int d = 5;
     T m;
     std::vector<T> coeffs; // coeffs[i] * x^i, унитарный: coeffs[d] == 1
+    // Действительные корни f (по возрастанию). Нужны для знаковых характеров:
+    // квадрат в Z[alpha] обязан быть положительным при каждом действительном
+    // вложении.
+    std::vector<long double> real_roots;
 };
 
 // Значение однородного полинома F(a,b) = sum c_i a^i b^(d-i).
@@ -681,6 +857,7 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     }
     if (!found)
         return best;
+    best.real_roots = real_roots_ld(best.coeffs);
     if (status_cb) {
         std::string s = "GNFS: полином d=" + std::to_string(d) + ", m="
                         + best.m.toString() + " (" + std::to_string(best.m.bit_width())
@@ -694,17 +871,38 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
 
 // --- Факторные базы -------------------------------------------------------
 
+// Логарифм простого в фиксированной точке: значение = round(256 * log2 p).
+// Масштаб 256 (1/256 бита) убирает систематическое занижение, которое было
+// при хранении floor(log2 p) в u8: решето тогда переполнялось «ложно горячими»
+// позициями (остаток заведомо больше lp^2) и точное деление выполнялось в
+// десятки раз чаще, чем нужно. Верхняя граница: нормы у нас < 2^254, поэтому
+// накопленная сумма < 256 * 254 < 65536 и помещается в u16.
+inline constexpr u32 kLogScale = 256;
+
+inline u16 fixed_log2(u32 p)
+{
+    // 256 * log2(p) == 256 * (биты + log2(мантисса)).
+    u32 b = 0;
+    u64 v = p;
+    while (v > 1) {
+        v >>= 1;
+        ++b;
+    }
+    const double frac = std::log2(static_cast<double>(p) / static_cast<double>(u64(1) << b));
+    return static_cast<u16>(std::lround(256.0 * (static_cast<double>(b) + frac)));
+}
+
 struct RFBEntry
 {
     u32 p;
-    u8 logp;
+    u16 logp;
 };
 
 struct AFBEntry
 {
     u32 p;
     u32 r;
-    u8 logp;
+    u16 logp;
 };
 
 struct FactorBase
@@ -733,8 +931,7 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
     for (u32 p : primes) {
         if (p > params.bound_rat)
             break;
-        u32 lp = (p >= 2) ? static_cast<u32>(std::log2(static_cast<double>(p))) : 0;
-        fb.rat.push_back({p, static_cast<u8>(std::min<u32>(lp, 255))});
+        fb.rat.push_back({p, fixed_log2(p)});
     }
 
     // Модули коэффициентов понадобятся при поиске корней; вычисляются в
@@ -767,9 +964,9 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
                     for (size_t i = 0; i < model.coeffs.size(); ++i)
                         cm[i] = static_cast<u32>(::bignum::ops::rem_u32(model.coeffs[i], p));
                     std::vector<u32> roots = poly_roots_mod_p(cm, p);
-                    const u32 lp = static_cast<u32>(std::log2(static_cast<double>(p)));
+                    const u16 lp = fixed_log2(p);
                     for (u32 r : roots)
-                        local[t].push_back({p, r, static_cast<u8>(std::min<u32>(lp, 255))});
+                        local[t].push_back({p, r, lp});
                     found.fetch_add(roots.size(), std::memory_order_relaxed);
                 }
             }

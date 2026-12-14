@@ -174,14 +174,18 @@ public:
         m_m_shift = model.m.bit_width();
         m_lp_rat2 = static_cast<u64>(params.lp_rat) * params.lp_rat;
         m_lp_alg2 = static_cast<u64>(params.lp_alg) * params.lp_alg;
+        m_rat_bound = params.bound_rat;
+        m_alg_bound = params.bound_alg;
         m_a_bits = static_cast<u32>(std::bit_width(params.sieve_A));
     }
 
     std::vector<Relation> run(size_t target_rows, u32 max_b,
-                              std::function<void(const std::string &)> status_cb)
+                              std::function<void(const std::string &)> status_cb,
+                              u32 start_b = 1)
     {
         m_target = target_rows;
         m_max_b = max_b;
+        m_b_counter.store(start_b);
         m_status_cb = status_cb;
         m_start = std::chrono::steady_clock::now();
         m_last_status = m_start;
@@ -228,6 +232,8 @@ private:
     u32 m_a_bits = 0;
     u64 m_lp_rat2 = 0;
     u64 m_lp_alg2 = 0;
+    u64 m_rat_bound = 1;   // верхняя граница простых РФБ
+    u64 m_alg_bound = 1;   // верхняя граница простых АФБ
 
     size_t m_target = 0;
     u32 m_max_b = 1;
@@ -264,13 +270,21 @@ private:
         val = f * bd;
     }
 
+    // Порог в фиксированной точке (единица — 1/256 бита). Позиция «горячая»,
+    // если накопленный лог покрывает норму за вычетом двух больших простых с
+    // небольшим запасом kSlackBits (логи в таблице точные, поэтому запас нужен
+    // только на округление, на кратности за пределами окна и на разброс |F|
+    // внутри блока).
+    static constexpr int kSlackBits = 3;
+
     int alg_threshold(i64 a, u32 b) const
     {
         long double v = 0.0L;
         eval_alg_ld(a, b, v);
         const double lp2 = 2.0 * std::log2(static_cast<double>(m_params.lp_alg));
         const double lg = std::log2(static_cast<double>(std::fabs(v)) + 1.0L);
-        const int th = static_cast<int>(std::floor(lg - lp2 - 14.0));
+        const int th = static_cast<int>(std::lround(
+            (lg - lp2 - static_cast<double>(kSlackBits)) * static_cast<double>(kLogScale)));
         return std::max(0, th);
     }
 
@@ -278,14 +292,30 @@ private:
     {
         const double lp2 = 2.0 * std::log2(static_cast<double>(m_params.lp_rat));
         const double lg = m_log2_m + std::log2(static_cast<double>(b));
-        const int th = static_cast<int>(std::floor(lg - lp2 - 14.0));
+        const int th = static_cast<int>(std::lround(
+            (lg - lp2 - static_cast<double>(kSlackBits)) * static_cast<double>(kLogScale)));
         return std::max(0, th);
     }
 
     // --- кофактор -----------------------------------------------------------
 
     // Остаток <= lp^2: годятся только 1 или 2 простых не больше lp.
-    bool finish_cofactor(u64 rem, u64 lp, std::vector<std::pair<u32, u16>> &out) const
+    //
+    // Важное наблюдение, позволяющее обойтись без проверок на простоту:
+    // остаток уже разделён на все простые факторной базы, поэтому все его
+    // простые делители больше fb_bound. Если fb_bound^2 > lp, то
+    //   * rem <= lp   => rem — простое (иначе у него был бы делитель <= sqrt(lp)
+    //     < fb_bound, который уже вычеркнут);
+    //   * p, q <= lp  => каждое из них простое по той же причине.
+    // Поэтому полная проверка Миллера-Рабина нужна только когда
+    // fb_bound^2 <= lp (у нас не бывает) или для страховки в отладочном пути.
+    bool cofactor_fast_path(u64 lp, u64 fb_bound) const
+    {
+        return fb_bound * fb_bound > lp;
+    }
+
+    bool finish_cofactor(u64 rem, u64 lp, u64 fb_bound,
+                         std::vector<std::pair<u32, u16>> &out) const
     {
         out.clear();
         if (rem <= 1)
@@ -295,19 +325,23 @@ private:
         const u64 lp2 = lp * lp;
         if (rem > lp2)
             return false;
-        if (is_prime64(rem)) {
-            if (rem > lp)
+        const bool fast = cofactor_fast_path(lp, fb_bound);
+        if (rem <= lp) {
+            if (!fast && !is_prime64(rem))
                 return false;
             out.push_back({static_cast<u32>(rem), 1});
             return true;
         }
+        // rem > lp: простое не годится (его значение больше lp).
+        if (is_probable_prime2(rem))
+            return false;
         const u64 p = brent_split64(rem);
         if (p == 0 || p == 1 || p == rem)
             return false;
         const u64 q = rem / p;
         if (p > lp || q > lp)
             return false;
-        if (!is_prime64(p) || !is_prime64(q))
+        if (!fast && (!is_prime64(p) || !is_prime64(q)))
             return false;
         const u32 lo = static_cast<u32>(std::min(p, q));
         const u32 hi = static_cast<u32>(std::max(p, q));
@@ -320,15 +354,12 @@ private:
         return true;
     }
 
-    // Алгебраическая сторона: остаток разбивается так же, но столбцом служит
-    // идеал (q, s), s = a * b^{-1} (mod q) — пара (q, s) несёт информацию о
-    // том, над каким корнем f лежит идеал.
-    bool finish_alg_cofactor(u64 rem, u64 lp, i64 a, u32 b,
+    bool finish_alg_cofactor(u64 rem, u64 lp, u64 fb_bound, i64 a, u32 b,
                              std::vector<std::pair<u64, u16>> &out) const
     {
         out.clear();
         std::vector<std::pair<u32, u16>> plain;
-        if (!finish_cofactor(rem, lp, plain))
+        if (!finish_cofactor(rem, lp, fb_bound, plain))
             return false;
         const u64 a_mod_q_base = static_cast<u64>(a < 0 ? -static_cast<u64>(a) : static_cast<u64>(a));
         for (const auto &e : plain) {
@@ -451,7 +482,8 @@ private:
         }
         if ((rrem >> 64) != 0)
             return false; // остаток заведомо больше lp^2
-        if (!finish_cofactor(static_cast<u64>(rrem), m_params.lp_rat, out.lp_rat))
+        if (!finish_cofactor(static_cast<u64>(rrem), m_params.lp_rat, m_rat_bound,
+                             out.lp_rat))
             return false;
 
         // --- алгебраическая сторона: |F(a,b)| ---
@@ -471,7 +503,8 @@ private:
         }
         if (!rem256.fits_u64())
             return false; // остаток заведомо больше lp^2
-        if (!finish_alg_cofactor(rem256.low64(), m_params.lp_alg, a, b, out.lp_alg))
+        if (!finish_alg_cofactor(rem256.low64(), m_params.lp_alg, m_alg_bound, a, b,
+                                 out.lp_alg))
             return false;
 
         out.ab.push_back({a, b});
@@ -519,7 +552,8 @@ private:
     {
         const u32 A = m_params.sieve_A;
         const u32 W = 2 * A + 1;
-        std::vector<u8> ratv(W), algv(W), hotmark(W, 0);
+        std::vector<u16> ratv(W), algv(W);
+        std::vector<u8> hotmark(W, 0);
         std::vector<u32> hotid(W, 0);
         std::vector<u32> starts_rat(m_fb.rat.size());
         std::vector<u32> starts_alg(m_fb.alg.size());
@@ -555,8 +589,8 @@ private:
                 break;
             }
 
-            std::memset(ratv.data(), 0, W);
-            std::memset(algv.data(), 0, W);
+            std::memset(ratv.data(), 0, W * sizeof(u16));
+            std::memset(algv.data(), 0, W * sizeof(u16));
 
             prepare_weights(b, weights);
 
@@ -567,9 +601,9 @@ private:
                     static_cast<u32>((static_cast<u64>(b % p) * m_rat_m_mod[i]) % p);
                 const u32 j0 = static_cast<u32>((root + A) % p);
                 starts_rat[i] = j0;
-                const u8 lp = m_fb.rat[i].logp;
+                const u16 lp = m_fb.rat[i].logp;
                 for (u32 j = j0; j < W; j += p)
-                    ratv[j] = static_cast<u8>(ratv[j] + lp);
+                    ratv[j] = static_cast<u16>(ratv[j] + lp);
             }
             for (u32 i = 0; i < m_fb.alg.size(); ++i) {
                 const u32 p = m_fb.alg[i].p;
@@ -581,9 +615,9 @@ private:
                 const u32 root = static_cast<u32>((static_cast<u64>(bm) * m_fb.alg[i].r) % p);
                 const u32 j0 = static_cast<u32>((root + A) % p);
                 starts_alg[i] = j0;
-                const u8 lp = m_fb.alg[i].logp;
+                const u16 lp = m_fb.alg[i].logp;
                 for (u32 j = j0; j < W; j += p)
-                    algv[j] = static_cast<u8>(algv[j] + lp);
+                    algv[j] = static_cast<u16>(algv[j] + lp);
             }
 
             // --- горячие позиции ---

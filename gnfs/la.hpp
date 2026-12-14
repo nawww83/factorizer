@@ -39,6 +39,7 @@ public:
     LaResult solve(std::vector<std::vector<u32>> rows, u32 ncols_in, size_t max_deps)
     {
         LaResult res;
+        size_t dbg_after_singletons = 0, dbg_merges = 0;
         res.rows = rows.size();
         res.cols = ncols_in;
         if (rows.size() <= 1)
@@ -61,14 +62,14 @@ public:
         rows.clear();
         rows.shrink_to_fit();
 
+        // Убирает ВСЕ вхождения строки r в столбец c (дубликаты возникают при
+        // повторном переиндексировании слитой строки).
         auto drop_from_col = [&](u32 c, u32 r) {
             auto it = col_rows.find(c);
             if (it == col_rows.end())
                 return;
             auto &v = it->second;
-            auto p = std::find(v.begin(), v.end(), r);
-            if (p != v.end())
-                v.erase(p);
+            v.erase(std::remove(v.begin(), v.end(), r), v.end());
             if (v.empty())
                 col_rows.erase(it);
         };
@@ -128,12 +129,23 @@ public:
             }
         };
         prune_singletons();
+        dbg_after_singletons = 0;
+        for (u32 r = 0; r < R; ++r)
+            if (live[r])
+                ++dbg_after_singletons;
 
         // --- SGE: строки малого веса ---------------------------------------
-        // Столбец, встречающийся в 2..4 строках, «сливает» их: строки
-        // складываются, столбец исчезает. Это резко уменьшает заполнение на
-        // матрицах с 2LP-структурой.
-        for (size_t max_w : {2, 2, 3, 3, 4}) {
+        // Столбец, встречающийся РОВНО в двух строках, позволяет их слить:
+        // r1 <- r1+r2, r2 удаляется, столбец исчезает. Это биекция на
+        // множестве зависимостей (любая зависимость содержит либо обе строки,
+        // либо ни одной), поэтому пространство зависимостей сохраняется, а
+        // заполнение падает.
+        //
+        // ВАЖНО: сливать 3 и более строк в одну нельзя — теряются зависимости,
+        // использующие лишь часть из них (например, пару), и при большом числе
+        // таких слияний ядро вырождается в пустое при том, что зависимости
+        // заведомо есть (строк больше, чем столбцов).
+        for (size_t max_w : {2, 2, 2, 2}) {
             std::vector<u32> cands;
             for (const auto &kv : col_rows)
                 if (kv.second.size() >= 2 && kv.second.size() <= max_w)
@@ -145,24 +157,32 @@ public:
                 if (it == col_rows.end() || it->second.size() < 2
                     || it->second.size() > max_w)
                     continue;
-                std::vector<u32> rl = it->second;
+                // Живые строки столбца. Отметки в col_rows могут содержать уже
+                // удалённые строки (они вычищаются ниже через remove_row).
+                std::vector<u32> rl;
+                for (u32 r : it->second)
+                    if (live[r])
+                        rl.push_back(r);
+                if (rl.size() < 2)
+                    continue;
                 std::sort(rl.begin(), rl.end(), [&](u32 a, u32 b) {
                     return cols[a].size() < cols[b].size();
                 });
                 const u32 pivot = rl[0];
                 if (cols[pivot].size() > 64)
                     continue;
-                std::vector<u32> old_cols = cols[pivot];
-                std::vector<u32> old_hist = hist[pivot];
+                const std::vector<u32> old_cols = cols[pivot];
                 for (size_t k = 1; k < rl.size(); ++k) {
                     const u32 r = rl[k];
                     if (!live[r] || r == pivot)
                         continue;
                     cols[pivot] = sxor(cols[pivot], cols[r]);
                     hist[pivot] = sxor(hist[pivot], hist[r]);
-                    live[r] = 0;
-                    cols[r].clear();
-                    hist[r].clear();
+                    // Удаляем r полностью: иначе его id останется в col_rows и
+                    // «мёртвая» строка может быть выбрана опорой следующей
+                    // склейки — тогда история живой строки теряется.
+                    remove_row(r);
+                    ++dbg_merges;
                 }
                 // Перестроить индекс для pivot: убрать по старым столбцам,
                 // добавить по новым.
@@ -170,11 +190,14 @@ public:
                     drop_from_col(oc, pivot);
                 for (u32 nc : cols[pivot])
                     col_rows[nc].push_back(pivot);
-                (void)old_hist;
             }
             prune_singletons();
         }
 
+        if (status_cb)
+            status_cb("GNFS: СЛАУ: после синглетонов " + std::to_string(dbg_after_singletons)
+                      + ", склеек " + std::to_string(dbg_merges) + ", живых столбцов "
+                      + std::to_string(col_rows.size()));
         // --- сборка активного ядра -----------------------------------------
         std::vector<u32> core;
         for (const auto &kv : col_rows)
@@ -184,10 +207,15 @@ public:
         core.erase(std::unique(core.begin(), core.end()), core.end());
         res.core_rows = core.size();
         res.core_cols = col_rows.size();
+        size_t dead = 0;
+        for (u32 r : core)
+            if (cols[r].empty())
+                ++dead;
         if (status_cb)
             status_cb("GNFS: СЛАУ: ядро " + std::to_string(core.size()) + " строк x "
                       + std::to_string(col_rows.size()) + " столбцов (вход "
-                      + std::to_string(R) + " x " + std::to_string(ncols_in) + ")");
+                      + std::to_string(R) + " x " + std::to_string(ncols_in) + ", мертвых "
+                      + std::to_string(dead) + ")");
         if (core.empty() || core.size() <= col_rows.size())
             return res;
 
@@ -204,16 +232,36 @@ public:
         }
 
         const size_t vec_words = (static_cast<size_t>(ncols_in) + 63) / 64;
-        const size_t hist_words = (core.size() + 63) / 64;
 
+        // Опоры хранятся в плоских массивах по номеру столбца: в горячем цикле
+        // это дешевле хеш-таблицы (нет промахов по хешу на каждый шаг) и даёт
+        // предсказуемое обращение к памяти. Пустой вектор = опоры нет.
+        //
+        // Вместо плотной «истории» (битовый вектор на каждую опору, столько же
+        // байт, сколько у самой строки) храним запись исключений `used` —
+        // номера столбцов-опор, которые прибавлялись к строке. Зависимость
+        // восстанавливается обратным ходом после исключения: это вдвое меньше
+        // памяти и вдвое меньше байт на шаг.
         struct Pivot
         {
             std::vector<u64> vec;
-            std::vector<u64> hist;
+            std::vector<u32> used;
+            u32 row = 0;
         };
-        std::unordered_map<u32, Pivot> pivots;
-        pivots.reserve(core.size() * 2);
+        std::vector<Pivot> pivots(ncols_in);
+        std::vector<u32> pivot_order;
+        pivot_order.reserve(core.size());
 
+        struct ZeroRow
+        {
+            u32 row;
+            std::vector<u32> used;
+        };
+        std::vector<ZeroRow> zero_list;
+
+        size_t zero_rows = 0, zero_empty_hist = 0;
+        std::vector<u64> vec;   // переиспользуемый буфер текущей строки
+        std::vector<u32> used;  // запись исключений текущей строки
         const auto t0 = std::chrono::steady_clock::now();
         for (size_t ord = 0; ord < core.size(); ++ord) {
             if ((ord & 0xFF) == 0 && stop_requested())
@@ -224,52 +272,109 @@ public:
                 status_cb("GNFS: СЛАУ: " + std::to_string(ord) + " / "
                           + std::to_string(core.size()) + " строк, "
                           + std::to_string(static_cast<u64>(ord / std::max(0.001, secs)))
-                          + " строк/с, опор " + std::to_string(pivots.size()));
+                          + " строк/с, опор " + std::to_string(pivot_order.size()));
             }
             const u32 r = core[ord];
-            std::vector<u64> vec(vec_words, 0);
+            vec.assign(vec_words, 0);
             for (u32 c : cols[r])
                 vec[c >> 6] ^= (1ULL << (c & 63));
-            std::vector<u64> hvec(hist_words, 0);
-            hvec[ord >> 6] |= (1ULL << (ord & 63));
+            used.clear();
 
             int msb = highest_bit(vec);
             while (msb >= 0) {
-                auto it = pivots.find(static_cast<u32>(msb));
-                if (it == pivots.end()) {
-                    pivots.emplace(static_cast<u32>(msb),
-                                   Pivot{std::move(vec), std::move(hvec)});
+                Pivot &pv = pivots[static_cast<size_t>(msb)];
+                if (pv.vec.empty()) {
+                    pv.vec = std::move(vec);
+                    pv.used = std::move(used);
+                    pv.vec.shrink_to_fit();
+                    pv.used.shrink_to_fit();
+                    pv.row = r;
+                    pivot_order.push_back(static_cast<u32>(msb));
                     break;
                 }
                 const size_t top_w = static_cast<size_t>(msb) >> 6;
-                const auto &pv = it->second.vec;
+                const u64 *src = pv.vec.data();
+                u64 *dst = vec.data();
                 for (size_t w = 0; w <= top_w; ++w)
-                    vec[w] ^= pv[w];
-                const auto &ph = it->second.hist;
-                for (size_t w = 0; w < hist_words; ++w)
-                    hvec[w] ^= ph[w];
+                    dst[w] ^= src[w];
+                used.push_back(static_cast<u32>(msb));
                 msb = highest_bit(vec);
             }
             if (msb >= 0)
                 continue;
 
-            // нулевая строка -> зависимость
-            std::vector<u32> comb;
-            for (size_t w = 0; w < hist_words; ++w) {
-                u64 word = hvec[w];
-                while (word) {
-                    const int b = static_cast<int>(std::countr_zero(word));
-                    const size_t idx = w * 64 + static_cast<size_t>(b);
-                    comb = sxor(comb, hist[core[idx]]);
-                    word &= (word - 1);
+            // нулевая строка -> потенциальная зависимость
+            ++zero_rows;
+            if (used.empty())
+                ++zero_empty_hist;
+            else
+                zero_list.push_back(ZeroRow{r, used});
+            if (zero_list.size() >= max_deps)
+                break;
+        }
+
+        // Восстановление зависимостей обратным ходом. Опоры создавались в
+        // порядке pivot_order, и каждая опора прибавляет только более ранние,
+        // поэтому достаточно пройти порядок в обратную сторону, распространяя
+        // чётность.
+        if (!zero_list.empty()) {
+            std::vector<unsigned char> par(ncols_in, 0);
+            std::vector<u32> touched;
+            std::vector<u32> comb, part;
+            for (const ZeroRow &zr : zero_list) {
+                touched.clear();
+                for (u32 c : zr.used) {
+                    if (!par[c])
+                        touched.push_back(c);
+                    par[c] ^= 1;
                 }
-            }
-            if (!comb.empty()) {
-                res.deps.push_back(std::move(comb));
-                if (res.deps.size() >= max_deps)
-                    break;
+                for (size_t i = pivot_order.size(); i-- > 0;) {
+                    const u32 c = pivot_order[i];
+                    if (!par[c])
+                        continue;
+                    for (u32 q : pivots[c].used) {
+                        if (!par[q])
+                            touched.push_back(q);
+                        par[q] ^= 1;
+                    }
+                }
+                // Набор участвующих строк ядра, затем разворот через hist:
+                // после синглетонов и склеек строка ядра — это XOR нескольких
+                // исходных строк, и зависимость нужна именно в исходных.
+                part.clear();
+                part.push_back(zr.row);
+                for (u32 c : touched)
+                    if (par[c])
+                        part.push_back(pivots[c].row);
+                std::sort(part.begin(), part.end());
+                part.erase(std::unique(part.begin(), part.end()), part.end());
+                comb.clear();
+                for (u32 rr : part)
+                    comb.insert(comb.end(), hist[rr].begin(), hist[rr].end());
+                std::sort(comb.begin(), comb.end());
+                // XOR исходных строк: оставляем нечётные вхождения.
+                {
+                    size_t w = 0;
+                    for (size_t i = 0; i < comb.size();) {
+                        size_t j = i;
+                        while (j < comb.size() && comb[j] == comb[i])
+                            ++j;
+                        if ((j - i) & 1)
+                            comb[w++] = comb[i];
+                        i = j;
+                    }
+                    comb.resize(w);
+                }
+                for (u32 c : touched)
+                    par[c] = 0;
+                if (comb.size() > 1)
+                    res.deps.push_back(comb);
             }
         }
+        if (status_cb)
+            status_cb("GNFS: СЛАУ: нулевых строк " + std::to_string(zero_rows)
+                      + " (из них с пустой историей " + std::to_string(zero_empty_hist)
+                      + "), опор " + std::to_string(pivot_order.size()));
         return res;
     }
 
