@@ -445,6 +445,14 @@ inline std::optional<LanczosResult> block_lanczos(
     res.threads_used = nthreads > 1;
 
     // A * V = M^T (M V). Храним только M (строки) и блочные буферы.
+    // Буферы и полосы потоков выделяются один раз: итераций тысячи, и
+    // перевыделение parts (по ncols u64 на поток) на каждой из них заметно.
+    std::vector<std::vector<u64>> parts;
+    if (pool.size() > 1) {
+        parts.resize(pool.size());
+        for (auto &p : parts)
+            p.assign(ncols, 0);
+    }
     auto forward = [&](const std::vector<u64> &v, std::vector<u64> &image) {
         // image[c] ^= v[r] для каждого столбца c строки r.
         if (pool.size() <= 1) {
@@ -459,9 +467,8 @@ inline std::optional<LanczosResult> block_lanczos(
             return;
         }
         // Параллельно по полосам строк, у каждого потока свой буфер.
-        std::vector<std::vector<u64>> parts(pool.size());
         for (auto &p : parts)
-            p.assign(ncols, 0);
+            std::fill(p.begin(), p.end(), 0);
         pool.run([&](u32 t) {
             auto &img = parts[t];
             const size_t lo = n * t / pool.size();
