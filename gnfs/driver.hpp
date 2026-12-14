@@ -310,12 +310,16 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         LaResult la;
         bool solved = false;
         // Блочный Ланцош: O((nrows/64)*nnz) без плотной матрицы, СЛАУ в ~10 раз
-        // быстрее плотной. Но его зависимости плотнее (≈половина строк), а
-        // извлечение корня растёт квадратично от размера зависимости, поэтому
-        // на нынешних размерах (128–176 бит) итог хуже. Включается явно:
-        // GNFS_LANCZOS=1. Пригоден, когда плотная СЛАУ станет невыносимой
-        // (большие размеры) — при условии ускорения sqrt.
-        if (std::getenv("GNFS_LANCZOS") != nullptr) {
+        // быстрее плотной. После ускорения sqrt (Карацуба в rq_mul) он выгоден
+        // по всему конвейеру на больших матрицах, но размер его зависимостей
+        // заметно гуляет, а sqrt растёт с ним; на 128–160 битах это качели с
+        // плотной СЛАУ. Поэтому сам включается только с ~80k столбцов (176+
+        // бит), где плотная СЛАУ уже дороже разброса sqrt. GNFS_LANCZOS=1
+        // форсирует Ланцош, GNFS_NO_LANCZOS=1 — плотный.
+        const bool want_lanczos =
+            std::getenv("GNFS_NO_LANCZOS") == nullptr
+            && (std::getenv("GNFS_LANCZOS") != nullptr || ncols >= 80000);
+        if (want_lanczos) {
             const u32 hw = std::thread::hardware_concurrency();
             const u32 threads = hw ? hw : 1;
             std::vector<std::vector<u32>> merged;

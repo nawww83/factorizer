@@ -214,25 +214,96 @@ inline RadixQ rq_sub(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
     return res;
 }
 
-inline RadixQ rq_mul(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
+// --- быстрое умножение цифр в базе q (Карацуба) ---------------------------
+// Свёртка массивов цифр (каждая < q). Коэффициенты свёртки при большом K не
+// влезают в u64, поэтому копим в __int128; итог переносится в базу q обычным
+// переносом. Ниже порога — школьное умножение.
+inline std::vector<__int128> conv_school(const u64 *a, size_t na, const u64 *b, size_t nb)
 {
-    std::vector<u64> acc(K, 0);
-    const size_t a_len = std::min(a.size(), K);
-    const size_t b_len = std::min(b.size(), K);
-    for (size_t i = 0; i < a_len; ++i) {
-        const u64 ai = a[i];
+    std::vector<__int128> out(na + nb - 1, 0);
+    for (size_t i = 0; i < na; ++i) {
+        const __int128 ai = a[i];
         if (ai == 0)
             continue;
-        const size_t max_j = std::min(b_len, K - i);
-        for (size_t j = 0; j < max_j; ++j)
-            acc[i + j] += ai * b[j];
+        for (size_t j = 0; j < nb; ++j)
+            out[i + j] += ai * static_cast<__int128>(b[j]);
     }
+    return out;
+}
+
+inline std::vector<__int128> conv_fast(const u64 *a, size_t na, const u64 *b, size_t nb)
+{
+    constexpr size_t kThreshold = 32;
+    if (na <= kThreshold || nb <= kThreshold || std::max(na, nb) <= kThreshold * 2)
+        return conv_school(a, na, b, nb);
+    const size_t m = (std::max(na, nb) + 1) / 2;
+    const size_t na0 = std::min(na, m), na1 = na > m ? na - m : 0;
+    const size_t nb0 = std::min(nb, m), nb1 = nb > m ? nb - m : 0;
+    const auto z0 = conv_fast(a, na0, b, nb0);
+    const auto z2 = conv_fast(a + m, na1, b + m, nb1);
+    std::vector<u64> sa(std::max(na0, na1), 0), sb(std::max(nb0, nb1), 0);
+    for (size_t i = 0; i < sa.size(); ++i)
+        sa[i] = (i < na0 ? a[i] : 0) + (i < na1 ? a[m + i] : 0);
+    for (size_t i = 0; i < sb.size(); ++i)
+        sb[i] = (i < nb0 ? b[i] : 0) + (i < nb1 ? b[m + i] : 0);
+    auto z1 = conv_fast(sa.data(), sa.size(), sb.data(), sb.size());
+    for (size_t i = 0; i < z0.size(); ++i)
+        z1[i] -= z0[i];
+    for (size_t i = 0; i < z2.size(); ++i)
+        z1[i] -= z2[i];
+    std::vector<__int128> out(na + nb - 1, 0);
+    for (size_t i = 0; i < z0.size(); ++i)
+        out[i] += z0[i];
+    for (size_t i = 0; i < z2.size() && 2 * m + i < out.size(); ++i)
+        out[2 * m + i] += z2[i];
+    for (size_t i = 0; i < z1.size() && m + i < out.size(); ++i)
+        out[m + i] += z1[i];
+    return out;
+}
+
+inline RadixQ rq_mul(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
+{
+    // Свёртка цифр: ниже порога — школьно, выше — Карацуба (см. conv_fast).
+    size_t a_len = std::min(a.size(), K);
+    size_t b_len = std::min(b.size(), K);
+    while (a_len > 0 && a[a_len - 1] == 0)
+        --a_len;
+    while (b_len > 0 && b[b_len - 1] == 0)
+        --b_len;
     RadixQ res(K, 0);
-    u64 carry = 0;
+    if (a_len == 0 || b_len == 0)
+        return res;
+    if (a_len <= 128 || b_len <= 128) {
+        std::vector<u64> acc(K, 0);
+        for (size_t i = 0; i < a_len; ++i) {
+            const u64 ai = a[i];
+            if (ai == 0)
+                continue;
+            const size_t max_j = std::min(b_len, K - i);
+            for (size_t j = 0; j < max_j; ++j)
+                acc[i + j] += ai * b[j];
+        }
+        u64 carry = 0;
+        for (size_t i = 0; i < K; ++i) {
+            const u64 cur = acc[i] + carry;
+            res[i] = static_cast<u32>(cur % q);
+            carry = cur / q;
+        }
+        return res;
+    }
+    std::vector<u64> av(a_len), bv(b_len);
+    for (size_t i = 0; i < a_len; ++i)
+        av[i] = a[i];
+    for (size_t i = 0; i < b_len; ++i)
+        bv[i] = b[i];
+    const std::vector<__int128> conv = conv_fast(av.data(), a_len, bv.data(), b_len);
+    __int128 carry = 0;
+    const __int128 qq = q;
     for (size_t i = 0; i < K; ++i) {
-        const u64 cur = acc[i] + carry;
-        res[i] = static_cast<u32>(cur % q);
-        carry = cur / q;
+        __int128 cur = carry + (i < conv.size() ? conv[i] : 0);
+        const __int128 rem = cur % qq;
+        res[i] = static_cast<u32>(rem);
+        carry = (cur - rem) / qq;
     }
     return res;
 }
@@ -675,7 +746,10 @@ private:
         size_t target_K = digits_for_bits(need_bits);
         bool root_ok = false;
         for (int attempt = 0; attempt < 10 && !root_ok; ++attempt) {
+            const auto tl = std::chrono::steady_clock::now();
             lift_root(target_K, f_full, prod_full, sqrt_rq);
+            const double lift_s =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count();
             root_ok = root_fits(sqrt_rq, target_K);
             if (std::getenv("GNFS_DBG_SQRT")) {
                 auto sq_full = poly_mul_radix_q(sqrt_rq, sqrt_rq, f_full, q, target_K, d);
@@ -683,9 +757,11 @@ private:
                 for (size_t i = 0; i < d && ok_K; ++i)
                     if (sq_full[i] != prod_full[i])
                         ok_K = false;
-                std::fprintf(stderr, "DBG sqrt: check K=%zu pairs=%zu sqrt^2==P:%s fits=%d\n",
-                             target_K, pairs.size(), ok_K ? "OK" : "BROKEN",
-                             static_cast<int>(root_ok));
+                std::fprintf(stderr,
+                             "DBG sqrt: attempt=%d pairs=%zu need_bits=%llu K=%zu lift=%.2fs "
+                             "sqrt^2==P:%s fits=%d\n",
+                             attempt, pairs.size(), (unsigned long long)need_bits, target_K,
+                             lift_s, ok_K ? "OK" : "BROKEN", static_cast<int>(root_ok));
             }
             if (!root_ok) {
                 need_bits = static_cast<u64>(need_bits * 1.6);
