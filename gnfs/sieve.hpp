@@ -147,6 +147,21 @@ struct U256
     }
 };
 
+// Ключ дедупликации пары (a,b). 64-битный финализатор, а не упаковка
+// (u32)a << 32 | b: при больших amul |a| выходит за 2^31, и усечение давало бы
+// коллизии между разными парами.
+inline u64 ab_key(i64 a, i64 b)
+{
+    u64 x = static_cast<u64>(a) * 0x9E3779B97F4A7C15ULL
+            + static_cast<u64>(b) * 0xC2B2AE3D27D4EB4FULL;
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
 // --- специальное решето (special-q): целочисленная решётка ------------------
 //
 // Идеал (q, alpha - s) задаёт решётку L = {(a,b) : a = s*b (mod q)} с
@@ -264,17 +279,33 @@ inline bool sq_congruence_basis(u32 p, u32 c1, u32 c2, SqBasis &out)
     return true;
 }
 
-// Построить сокращённый базис решений c1*u + c2*v = 0 (mod p) и перечислить
-// точки решётки в прямоугольнике [u_lo,u_hi] x [v_lo,v_hi].
-template <typename F>
-inline void sq_each_congruence(u32 p, u32 c1, u32 c2, i64 u_lo, i64 u_hi, i64 v_lo,
-                               i64 v_hi, F &&mark)
+// Готовая конгруэнция: базис решётки c1*u + c2*v = 0 (mod p) приводится по
+// Гауссу один раз на (q, p) и переиспользуется вторым проходом. Без кэша
+// sq_congruence_basis (inv_mod64 + sq_gauss) считался дважды для каждой пары
+// (q, элемент факторной базы), а это была заметная доля времени special-q.
+struct SqCong
 {
-    SqBasis bs;
-    if (!sq_congruence_basis(p, c1, c2, bs))
+    SqBasis b{1, 0, 0, 1};
+    bool ok = false; // false: c1 == c2 == 0 (p | q) — решётка не определена
+};
+
+// Перечислить точки конгруэнции в прямоугольнике [u_lo,u_hi] x [v_lo,v_hi].
+template <typename F>
+inline void sq_enum_basis(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi,
+                          F &&mark)
+{
+    if (!c.ok)
         return;
-    sq_enum_lattice(bs.a1, bs.b1, bs.a2, bs.b2, u_lo, u_hi, v_lo, v_hi,
+    sq_enum_lattice(c.b.a1, c.b.b1, c.b.a2, c.b.b2, u_lo, u_hi, v_lo, v_hi,
                     std::forward<F>(mark));
+}
+
+// Посчитать конгруэнцию (один inv_mod64 + приведение по Гауссу).
+inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2)
+{
+    SqCong c;
+    c.ok = sq_congruence_basis(p, c1, c2, c.b);
+    return c;
 }
 
 // Простые в [lo,hi] сегментированным решетом (для диапазона special-q).
@@ -351,6 +382,13 @@ public:
         m_rat_m_mod.resize(fb.rat.size());
         for (size_t i = 0; i < fb.rat.size(); ++i)
             m_rat_m_mod[i] = static_cast<u32>(::bignum::ops::rem_u32(model.m, fb.rat[i].p));
+
+        // m mod p^k для степеней малых простых (решето добавляет log2(p) за
+        // каждую копию p в норме, см. FbPower).
+        m_pp_rat_mod.resize(fb.pp_rat.size());
+        for (size_t i = 0; i < fb.pp_rat.size(); ++i)
+            m_pp_rat_mod[i] =
+                static_cast<u32>(::bignum::ops::rem_u32(model.m, fb.pp_rat[i].mod));
 
         m_coeff_u256.resize(model.coeffs.size());
         for (size_t i = 0; i < model.coeffs.size(); ++i)
@@ -461,6 +499,7 @@ private:
     long double m_ld_m = 0.0L;
     double m_log2_m = 0.0;
     std::vector<u32> m_rat_m_mod;
+    std::vector<u32> m_pp_rat_mod; // m mod p^k для FbPower рациональной стороны
     // m может не влезать в u64: при 320-400 битах и d = 5…6 это 2^64…2^80.
     // Рациональная норма |a - b*m| всё равно помещается в 128 бит
     // (m < 2^118 и b*m < 2^124), поэтому храним m в 128 битах.
@@ -875,6 +914,10 @@ private:
         std::vector<std::vector<u32>> buckets;
         std::vector<Relation> local;
         std::vector<U256> weights;
+        // Предвычисленные конгруэнции (базис решётки) для всех элементов
+        // факторной базы: считаются в первом проходе, используются во втором,
+        // чтобы не вызывать inv_mod64 и приведение по Гауссу повторно.
+        std::vector<SqCong> cong_rat, cong_alg, cong_pp_rat, cong_pp_alg;
     };
 
     static u32 sq_mod(i64 x, u32 p)
@@ -951,14 +994,25 @@ private:
         };
 
         // --- проход 1: логи ---
+        // Конгруэнции считаем один раз и запоминаем: второй проход берёт
+        // готовый базис и не вызывает inv_mod64 повторно.
+        if (ctx.cong_rat.size() != m_fb.rat.size())
+            ctx.cong_rat.assign(m_fb.rat.size(), SqCong{});
+        if (ctx.cong_alg.size() != m_fb.alg.size())
+            ctx.cong_alg.assign(m_fb.alg.size(), SqCong{});
+        if (ctx.cong_pp_rat.size() != m_fb.pp_rat.size())
+            ctx.cong_pp_rat.assign(m_fb.pp_rat.size(), SqCong{});
+        if (ctx.cong_pp_alg.size() != m_fb.pp_alg.size())
+            ctx.cong_pp_alg.assign(m_fb.pp_alg.size(), SqCong{});
         for (u32 i = 0; i < m_fb.rat.size(); ++i) {
             const u32 p = m_fb.rat[i].p;
             const u32 r = m_rat_m_mod[i];
             const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
             const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
             const u16 lp = m_fb.rat[i].logp;
-            sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi,
-                               [&](i64 u, i64 v) { ctx.ratv[pos(u, v)] += lp; });
+            ctx.cong_rat[i] = sq_make_cong(p, c1, c2);
+            sq_enum_basis(ctx.cong_rat[i], u_lo, u_hi, v_lo, v_hi,
+                         [&](i64 u, i64 v) { ctx.ratv[pos(u, v)] += lp; });
         }
         for (u32 i = 0; i < m_fb.alg.size(); ++i) {
             const u32 p = m_fb.alg[i].p;
@@ -966,8 +1020,30 @@ private:
             const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
             const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
             const u16 lp = m_fb.alg[i].logp;
-            sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi,
-                               [&](i64 u, i64 v) { ctx.algv[pos(u, v)] += lp; });
+            ctx.cong_alg[i] = sq_make_cong(p, c1, c2);
+            sq_enum_basis(ctx.cong_alg[i], u_lo, u_hi, v_lo, v_hi,
+                         [&](i64 u, i64 v) { ctx.algv[pos(u, v)] += lp; });
+        }
+        // Степени малых простых (см. FbPower): тот же лог за каждую копию p.
+        for (size_t k = 0; k < m_fb.pp_rat.size(); ++k) {
+            const u32 q = m_fb.pp_rat[k].mod;
+            const u32 r = m_pp_rat_mod[k];
+            const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, q);
+            const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, q);
+            const u16 lp = m_fb.pp_rat[k].logp;
+            ctx.cong_pp_rat[k] = sq_make_cong(q, c1, c2);
+            sq_enum_basis(ctx.cong_pp_rat[k], u_lo, u_hi, v_lo, v_hi,
+                         [&](i64 u, i64 v) { ctx.ratv[pos(u, v)] += lp; });
+        }
+        for (size_t k = 0; k < m_fb.pp_alg.size(); ++k) {
+            const u32 q = m_fb.pp_alg[k].mod;
+            const u32 r = m_fb.pp_alg[k].root;
+            const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, q);
+            const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, q);
+            const u16 lp = m_fb.pp_alg[k].logp;
+            ctx.cong_pp_alg[k] = sq_make_cong(q, c1, c2);
+            sq_enum_basis(ctx.cong_pp_alg[k], u_lo, u_hi, v_lo, v_hi,
+                         [&](i64 u, i64 v) { ctx.algv[pos(u, v)] += lp; });
         }
 
         // --- горячие позиции ---
@@ -1025,16 +1101,11 @@ private:
         }
 
         m_stat_hot.fetch_add(ctx.hot.size(), std::memory_order_relaxed);
-
         if (!ctx.hot.empty()) {
             // --- проход 2: точные делящие простые для горячих позиций ---
             ctx.buckets.assign(ctx.hot.size(), {});
             for (u32 i = 0; i < m_fb.rat.size(); ++i) {
-                const u32 p = m_fb.rat[i].p;
-                const u32 r = m_rat_m_mod[i];
-                const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
-                const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-                sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi, [&](i64 u, i64 v) {
+                sq_enum_basis(ctx.cong_rat[i], u_lo, u_hi, v_lo, v_hi, [&](i64 u, i64 v) {
                     const size_t idx = pos(u, v);
                     if (!ctx.hotmark[idx])
                         return;
@@ -1044,11 +1115,7 @@ private:
                 });
             }
             for (u32 i = 0; i < m_fb.alg.size(); ++i) {
-                const u32 p = m_fb.alg[i].p;
-                const u32 r = m_fb.alg[i].r;
-                const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
-                const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-                sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi, [&](i64 u, i64 v) {
+                sq_enum_basis(ctx.cong_alg[i], u_lo, u_hi, v_lo, v_hi, [&](i64 u, i64 v) {
                     const size_t idx = pos(u, v);
                     if (!ctx.hotmark[idx])
                         return;
@@ -1057,7 +1124,6 @@ private:
                         bk.push_back(0x80000000u | i);
                 });
             }
-
             ctx.local.clear();
             std::vector<u32> rat_hits, alg_hits;
             for (size_t h = 0; h < ctx.hot.size(); ++h) {
@@ -1089,10 +1155,7 @@ private:
             if (!ctx.local.empty()) {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 for (auto &rel : ctx.local) {
-                    const u64 key =
-                        (static_cast<u64>(static_cast<u32>(static_cast<i64>(rel.ab[0].first)))
-                         << 32)
-                        | rel.ab[0].second;
+                    const u64 key = ab_key(rel.ab[0].first, rel.ab[0].second);
                     if (!m_seen.insert(key).second)
                         continue;
                     m_relations.push_back(std::move(rel));
@@ -1139,6 +1202,12 @@ private:
         const u32 alg_n = static_cast<u32>(m_fb.alg.size());
         std::vector<u32> starts_rat(rat_n);
         std::vector<u32> starts_alg(alg_n);
+        // Старты по степеням малых простых p^k: те же приёмы, что и для первых
+        // степеней, только шаг p^k (см. FbPower в common.hpp).
+        const size_t pp_rat_n = m_fb.pp_rat.size();
+        const size_t pp_alg_n = m_fb.pp_alg.size();
+        std::vector<u32> starts_pp_rat(pp_rat_n);
+        std::vector<u32> starts_pp_alg(pp_alg_n);
         std::vector<u32> hot;
         std::vector<U256> weights;
         std::vector<std::vector<u32>> buckets;
@@ -1178,6 +1247,16 @@ private:
                 starts_alg[i] = static_cast<u32>(
                     ((static_cast<u64>(b % p) * m_fb.alg[i].r) + A) % p);
             }
+            for (size_t k = 0; k < pp_rat_n; ++k) {
+                const u32 q = m_fb.pp_rat[k].mod;
+                starts_pp_rat[k] = static_cast<u32>(
+                    ((static_cast<u64>(b % q) * m_pp_rat_mod[k]) + A) % q);
+            }
+            for (size_t k = 0; k < pp_alg_n; ++k) {
+                const u32 q = m_fb.pp_alg[k].mod;
+                starts_pp_alg[k] = static_cast<u32>(
+                    ((static_cast<u64>(b % q) * m_fb.pp_alg[k].root) + A) % q);
+            }
         };
 
         auto bump_last_b = [&](u32 b) {
@@ -1215,6 +1294,18 @@ private:
                             j -= m_fb.alg[i].p;
                         starts_alg[i] = j;
                     }
+                    for (size_t k = 0; k < pp_rat_n; ++k) {
+                        u32 j = starts_pp_rat[k] + m_pp_rat_mod[k];
+                        if (j >= m_fb.pp_rat[k].mod)
+                            j -= m_fb.pp_rat[k].mod;
+                        starts_pp_rat[k] = j;
+                    }
+                    for (size_t k = 0; k < pp_alg_n; ++k) {
+                        u32 j = starts_pp_alg[k] + m_fb.pp_alg[k].root;
+                        if (j >= m_fb.pp_alg[k].mod)
+                            j -= m_fb.pp_alg[k].mod;
+                        starts_pp_alg[k] = j;
+                    }
                 }
 
                 // Нормы считаем в фиксированной ширине (128/256 бит). Для больших
@@ -1245,6 +1336,20 @@ private:
                     const u32 p = m_fb.alg[i].p;
                     const u16 lp = m_fb.alg[i].logp;
                     for (u32 j = starts_alg[i]; j < W; j += p)
+                        algv[j] = static_cast<u16>(algv[j] + lp);
+                }
+                // Степени малых простых: log2(p) за каждую копию p в норме,
+                // иначе гладкие числа с 2^10 * 3^6 * 5^4 недобирают 10-20 бит.
+                for (size_t k = 0; k < pp_rat_n; ++k) {
+                    const u32 q = m_fb.pp_rat[k].mod;
+                    const u16 lp = m_fb.pp_rat[k].logp;
+                    for (u32 j = starts_pp_rat[k]; j < W; j += q)
+                        ratv[j] = static_cast<u16>(ratv[j] + lp);
+                }
+                for (size_t k = 0; k < pp_alg_n; ++k) {
+                    const u32 q = m_fb.pp_alg[k].mod;
+                    const u16 lp = m_fb.pp_alg[k].logp;
+                    for (u32 j = starts_pp_alg[k]; j < W; j += q)
                         algv[j] = static_cast<u16>(algv[j] + lp);
                 }
 
@@ -1330,8 +1435,7 @@ private:
                 if (!local.empty()) {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     for (auto &rel : local) {
-                        const u64 key = (static_cast<u64>(static_cast<u32>(rel.ab[0].first + A64)) << 32)
-                                        | rel.ab[0].second;
+                        const u64 key = ab_key(rel.ab[0].first, rel.ab[0].second);
                         if (!m_seen.insert(key).second)
                             continue;
                         m_relations.push_back(std::move(rel));

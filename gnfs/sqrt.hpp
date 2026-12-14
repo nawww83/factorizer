@@ -236,6 +236,10 @@ inline std::vector<__int128> conv_fast(const u64 *a, size_t na, const u64 *b, si
     constexpr size_t kThreshold = 32;
     if (na <= kThreshold || nb <= kThreshold || std::max(na, nb) <= kThreshold * 2)
         return conv_school(a, na, b, nb);
+    // Стоп на верхних уровнях рекурсии: возвращаем нули правильного размера
+    // (см. комментарий в ntt_conv).
+    if (stop_requested())
+        return std::vector<__int128>(na + nb - 1, 0);
     const size_t m = (std::max(na, nb) + 1) / 2;
     const size_t na0 = std::min(na, m), na1 = na > m ? na - m : 0;
     const size_t nb0 = std::min(nb, m), nb1 = nb > m ? nb - m : 0;
@@ -275,14 +279,26 @@ struct NttMod
     u64 w = 0;   // первообразный корень порядка 2^v
 };
 
+// Умножение по модулю для NTT.
+//
+// Модули NTT держим меньше 2^32: тогда произведение двух вычетов меньше 2^64 и
+// достаточно обычного u64 (быстрее 128-битного деления). Для модулей >= 2^32
+// оставлен 128-битный путь, чтобы не было тихого переполнения.
+inline u64 ntt_mul(u64 a, u64 b, u64 p)
+{
+    if (p < (u64{1} << 32))
+        return a * b % p;
+    return static_cast<u64>(static_cast<unsigned __int128>(a) * b % p);
+}
+
 inline u64 ntt_pow(u64 a, u64 e, u64 p)
 {
     u64 r = 1 % p;
     a %= p;
     while (e) {
         if (e & 1)
-            r = r * a % p;
-        a = a * a % p;
+            r = ntt_mul(r, a, p);
+        a = ntt_mul(a, a, p);
         e >>= 1;
     }
     return r;
@@ -328,17 +344,17 @@ inline void ntt(std::vector<u64> &a, const NttMod &m, bool invert)
             const size_t half = len >> 1;
             for (size_t j = 0; j < half; ++j) {
                 const u64 u = a[i + j];
-                const u64 t = a[i + j + half] * wn % p;
+                const u64 t = ntt_mul(a[i + j + half], wn, p);
                 a[i + j] = (u + t) % p;
                 a[i + j + half] = (u + p - t) % p;
-                wn = wn * wl % p;
+                wn = ntt_mul(wn, wl, p);
             }
         }
     }
     if (invert) {
         const u64 inv_n = ntt_pow(n, p - 2, p);
         for (auto &x : a)
-            x = x * inv_n % p;
+            x = ntt_mul(x, inv_n, p);
     }
 }
 
@@ -346,10 +362,20 @@ inline std::vector<u64> ntt_conv(const u64 *a, size_t na, const u64 *b, size_t n
                                  const NttMod &m)
 {
     const size_t need = na + nb - 1;
+    // Реакция на «Стоп» внутри подъёма Гензеля: возвращаем вектор правильного
+    // размера (нули), чтобы не ломать индексацию у вызывающего. Результат всё
+    // равно не будет использован: lift_root после каждого умножения проверяет
+    // stop_requested() и возвращает отказ.
+    if (stop_requested())
+        return std::vector<u64>(need, 0);
     size_t n = 1;
     while (n < need)
         n <<= 1;
-    std::vector<u64> fa(n, 0), fb(n, 0);
+    // Рабочие буферы живут в thread_local: подъём Гензеля делает тысячи
+    // умножений, и перевыделение двух векторов длины n каждый раз заметно.
+    static thread_local std::vector<u64> fa, fb;
+    fa.assign(n, 0);
+    fb.assign(n, 0);
     for (size_t i = 0; i < na; ++i)
         fa[i] = a[i] % m.p;
     for (size_t i = 0; i < nb; ++i)
@@ -360,18 +386,29 @@ inline std::vector<u64> ntt_conv(const u64 *a, size_t na, const u64 *b, size_t n
         fa[i] = fa[i] * fb[i] % m.p;
     ntt(fa, m, true);
     fa.resize(need);
-    return fa;
+    return std::vector<u64>(fa.begin(), fa.end());
 }
 
 inline std::vector<__int128> conv_ntt(const u64 *a, size_t na, const u64 *b, size_t nb)
 {
-    static const NttMod m1 = make_ntt_mod(469762049);
-    static const NttMod m2 = make_ntt_mod(167772161);
-    static const NttMod m3 = make_ntt_mod(1224736769);
+    static const NttMod m1 = make_ntt_mod(469762049);   // 7*2^26+1
+    static const NttMod m2 = make_ntt_mod(167772161);   // 5*2^25+1
+    // Раньше здесь было 1224736769 (73*2^24+1), что ограничивало длину
+    // преобразования 2^24 (K до 8M цифр). 2281701377 = 17*2^27+1 поднимает
+    // предел conv_ntt до 2^25 (его задаёт m2), т.е. K до 16M цифр.
+    // Произведение трёх модулей ~2^87 по-прежнему больше любого коэффициента
+    // свёртки, так что CRT остаётся точным.
+    static const NttMod m3 = make_ntt_mod(2281701377);
     const size_t need = na + nb - 1;
     const auto r1 = ntt_conv(a, na, b, nb, m1);
+    if (stop_requested())
+        return std::vector<__int128>(need, 0);
     const auto r2 = ntt_conv(a, na, b, nb, m2);
+    if (stop_requested())
+        return std::vector<__int128>(need, 0);
     const auto r3 = ntt_conv(a, na, b, nb, m3);
+    if (stop_requested())
+        return std::vector<__int128>(need, 0);
     // CRT (Гарнер) в точное __int128; произведение простых ~2^86 > максимума
     // коэффициента свёртки.
     const u64 inv_p1_mod_p2 = ntt_pow(m1.p % m2.p, m2.p - 2, m2.p);
@@ -437,7 +474,9 @@ inline RadixQ rq_mul(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
             return static_cast<size_t>(std::strtoull(s, nullptr, 10));
         return size_t{110000};
     }();
-    const bool use_ntt = need > k_ntt_min && ntt_len <= (size_t{1} << 24);
+    // Предел длины NTT задан наименьшей 2-адичностью из трёх модулей
+    // (m2 = 5*2^25+1), поэтому 2^25: K до 16M цифр.
+    const bool use_ntt = need > k_ntt_min && ntt_len <= (size_t{1} << 25);
     const std::vector<__int128> conv =
         use_ntt ? conv_ntt(av.data(), a_len, bv.data(), b_len)
                 : conv_fast(av.data(), a_len, bv.data(), b_len);
@@ -493,12 +532,16 @@ inline std::vector<RadixQ> poly_mul_radix_q(const std::vector<RadixQ> &A,
 {
     std::vector<RadixQ> prod(2 * d - 1, RadixQ(K, 0));
     for (size_t i = 0; i < d; ++i) {
+        if (stop_requested())
+            break; // значения не нужны: lift_root сразу вернёт отказ
         for (size_t j = 0; j < d; ++j) {
             const RadixQ term = rq_mul(A[i], B[j], q, K);
             prod[i + j] = rq_add(prod[i + j], term, q, K);
         }
     }
     for (int i = static_cast<int>(2 * d - 2); i >= static_cast<int>(d); --i) {
+        if (stop_requested())
+            break;
         const RadixQ &lead = prod[static_cast<size_t>(i)];
         for (size_t j = 0; j < d; ++j) {
             const RadixQ sub = rq_mul(lead, f_rq[j], q, K);
@@ -558,6 +601,8 @@ public:
         }
         T x(1);
         for (const auto &kv : fb_powers) {
+            if (stop_requested())
+                return std::nullopt;
             const u32 half = kv.second / 2;
             if (half == 0)
                 continue;
@@ -586,6 +631,8 @@ public:
         std::vector<std::pair<i64, u32>> pairs;
         double norm_bits = 0.0;
         for (const Relation *r : rels) {
+            if (stop_requested())
+                return std::nullopt;
             for (const auto &ab : r->ab)
                 pairs.push_back(ab);
             for (size_t k = 0; k < r->alg_idx.size(); ++k) {
@@ -599,6 +646,8 @@ public:
         }
         if (pairs.empty())
             return std::nullopt;
+        if (stop_requested())
+            return std::nullopt;
         return compute_sqrt(pairs, norm_bits);
     }
 
@@ -610,6 +659,7 @@ private:
                                   double norm_bits) const
     {
         const size_t d = static_cast<size_t>(m_d);
+        (void)norm_bits; // оценка размера нормы: K подбирается по факту
         // --- выбор q ---
         u32 q = 0;
         std::vector<u32> f_mod_q(d + 1, 0);
@@ -814,7 +864,7 @@ private:
         };
 
         auto lift_root = [&](size_t K, std::vector<RadixQ> &f_out, std::vector<RadixQ> &prod_out,
-                             std::vector<RadixQ> &sqrt_out) {
+                             std::vector<RadixQ> &sqrt_out) -> bool {
             f_out.assign(d + 1, RadixQ(K, 0));
             for (size_t i = 0; i <= d; ++i)
                 f_out[i] = rq_from_T(m_coeffs[i], q, K);
@@ -824,12 +874,18 @@ private:
                 const RadixQ deg_rq = rq_from_signed(static_cast<i64>(i), q, K);
                 f_deriv_rq[i - 1] = rq_mul(f_out[i], deg_rq, q, K);
             }
+            if (stop_requested())
+                return false;
             auto f_deriv_sq_rq = poly_mul_radix_q(f_deriv_rq, f_deriv_rq, f_out, q, K, d);
 
             prod_out = build_product_tree(pairs, f_out, q, K);
+            if (stop_requested())
+                return false;
             for (auto &coeff : prod_out)
                 coeff = rq_extend_sign(std::move(coeff), K, q);
             prod_out = poly_mul_radix_q(prod_out, f_deriv_sq_rq, f_out, q, K, d);
+            if (stop_requested())
+                return false;
             if (negate_prod) {
                 const RadixQ zero_rq(K, 0);
                 for (size_t i = 0; i < d; ++i)
@@ -869,9 +925,12 @@ private:
                     three_minus[i] = rq_mul(three_minus[i], half_rq, q, next_K);
                 }
                 S = poly_mul_radix_q(S, three_minus, f_cur, q, next_K, d);
+                if (stop_requested())
+                    return false;
                 cur_K = next_K;
             }
             sqrt_out = poly_mul_radix_q(prod_out, S, f_out, q, K, d);
+            return !stop_requested();
         };
 
         auto root_fits = [&](const std::vector<RadixQ> &c_rq, size_t K) {
@@ -890,8 +949,11 @@ private:
         size_t target_K = digits_for_bits(need_bits);
         bool root_ok = false;
         for (int attempt = 0; attempt < 10 && !root_ok; ++attempt) {
+            if (stop_requested())
+                return std::nullopt;
             const auto tl = std::chrono::steady_clock::now();
-            lift_root(target_K, f_full, prod_full, sqrt_rq);
+            if (!lift_root(target_K, f_full, prod_full, sqrt_rq))
+                return std::nullopt; // остановка пользователем
             const double lift_s =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count();
             root_ok = root_fits(sqrt_rq, target_K);
@@ -923,6 +985,8 @@ private:
         T Y(0);
         T m_pow(1);
         for (size_t i = 0; i < d; ++i) {
+            if (stop_requested())
+                return std::nullopt;
             const RadixQ &c_rq = sqrt_rq[i];
             const bool is_neg = (c_rq.back() > q / 2);
             const RadixQ abs_rq =
@@ -978,6 +1042,8 @@ private:
             node_bits.push_back(bits);
         }
         while (level.size() > 1) {
+            if (stop_requested())
+                return std::vector<RadixQ>(d, RadixQ(1, 0)); // не используется
             std::vector<std::vector<RadixQ>> next_level;
             std::vector<u64> next_bits;
             next_level.reserve((level.size() + 1) / 2);

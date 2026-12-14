@@ -339,11 +339,14 @@ inline std::vector<std::vector<u32>> prune_singleton_rows(
     const size_t n = rows.size();
     std::vector<std::vector<u32>> col_rows(ncols);
     std::vector<u32> col_count(ncols, 0);
-    for (size_t r = 0; r < n; ++r)
+    for (size_t r = 0; r < n; ++r) {
+        if ((r & 0xFFF) == 0 && stop_requested())
+            return {}; // пустая матрица: вызывающий сразу вернёт «нет данных»
         for (u32 c : rows[r]) {
             col_rows[c].push_back(static_cast<u32>(r));
             ++col_count[c];
         }
+    }
 
     std::vector<char> alive(n, 1);
     std::vector<u32> stack;
@@ -352,6 +355,8 @@ inline std::vector<std::vector<u32>> prune_singleton_rows(
             stack.push_back(c);
 
     while (!stack.empty()) {
+        if ((stack.size() & 0xFFF) == 0 && stop_requested())
+            return {};
         const u32 c = stack.back();
         stack.pop_back();
         if (col_count[c] != 1)

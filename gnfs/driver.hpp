@@ -86,7 +86,13 @@ inline std::vector<std::vector<u32>> build_matrix(const std::vector<Relation> &r
 
     std::vector<std::vector<u32>> rows;
     rows.reserve(rels.size());
-    for (const auto &rel : rels) {
+    for (size_t ri = 0; ri < rels.size(); ++ri) {
+        // Сборка матрицы — самая долгая часть после фильтра (легендры по QCB,
+        // знаки вложений на каждый двучлен), поэтому здесь тоже нужна
+        // периодическая проверка остановки.
+        if ((ri & 0xFFF) == 0 && stop_requested())
+            return rows;
+        const auto &rel = rels[ri];
         std::vector<u32> cols;
         cols.reserve(rel.rat_idx.size() + rel.alg_idx.size() + Q + 4);
         if (rel.rat_neg)
@@ -324,11 +330,18 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             }
         } // !sq_ready
 
+        // Остановку проверяем на каждой границе стадии: materialize миллионов
+        // соотношений, сборка матрицы и СЛАУ — это секунды-минуты, и без
+        // проверок кнопка «Стоп» на них не реагирует.
+        if (stop_requested())
+            return std::nullopt;
         full = engine.full();
 
         // --- матрица и СЛАУ -------------------------------------------------
         u32 ncols = 0;
         auto rows = build_matrix<T>(full, fb, model.real_roots, ncols);
+        if (stop_requested())
+            return std::nullopt;
         if (const char *dump = std::getenv("GNFS_DUMP_MATRIX")) {
             // Отладочный дамп: каждая строка — число столбцов, затем индексы.
             if (FILE *f = std::fopen(dump, "wb")) {
@@ -349,9 +362,12 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         // Сколько строк вообще имеет непустую историю (диагностика СЛАУ).
         {
             size_t zeros = 0;
-            for (const auto &r : rows)
-                if (r.empty())
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (rows[i].empty())
                     ++zeros;
+                if ((i & 0xFFF) == 0 && stop_requested())
+                    return std::nullopt;
+            }
             say("GNFS: СЛАУ: пустых строк " + std::to_string(zeros) + " из "
                 + std::to_string(rows.size()));
         }
@@ -371,22 +387,54 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         if (want_lanczos) {
             const u32 hw = std::thread::hardware_concurrency();
             const u32 threads = hw ? hw : 1;
+            // Сжатие перед Ланцошем включается только по GNFS_LANCZOS_SGE=1.
+            // Замер на 128-битном прогоне: сжатие стоит ~1 с (38.9k x 35.3k ->
+            // 27.1k x 21.4k), сам Ланцош быстрее, но развёрнутые через hist
+            // зависимости получаются ПЛОТНЕЕ, и sqrt дорожает сильнее, чем
+            // экономит СЛАУ: 32.2 с против 29.5 с по всему конвейеру.
+            const bool lanczos_sge = std::getenv("GNFS_LANCZOS_SGE") != nullptr;
+            const auto ts = std::chrono::steady_clock::now();
+            SgeCore core;
+            const std::vector<std::vector<u32>> *lanc_rows = &rows;
+            u32 lanc_cols = ncols;
+            if (lanczos_sge) {
+                core = sge_core(sge_compress(rows, ncols));
+                lanc_rows = &core.rows;
+                lanc_cols = static_cast<u32>(core.cols);
+                if (status_cb)
+                    status_cb("GNFS: Ланцош: после сжатия "
+                              + std::to_string(core.rows.size()) + " строк x "
+                              + std::to_string(core.cols) + " столбцов (вход "
+                              + std::to_string(rows.size()) + " x " + std::to_string(ncols)
+                              + ") за "
+                              + std::to_string(static_cast<u64>(
+                                    secs(ts, std::chrono::steady_clock::now())))
+                              + " с");
+            }
             std::vector<std::vector<u32>> merged;
-            for (int attempt = 0; attempt < 3 && merged.size() < 8; ++attempt) {
-                auto blr = block_lanczos(rows, ncols, 8, threads, status_cb);
-                if (!blr)
-                    continue;
-                for (auto &d : blr->deps) {
-                    if (merged.size() >= 8)
-                        break;
-                    bool dup = false;
-                    for (const auto &e : merged)
-                        if (e == d) {
-                            dup = true;
+            if (lanc_rows->size() > lanc_cols && lanc_cols > 0) {
+                for (int attempt = 0; attempt < 3 && merged.size() < 8; ++attempt) {
+                    auto blr = block_lanczos(*lanc_rows, lanc_cols, 8, threads, status_cb);
+                    if (!blr)
+                        continue;
+                    for (auto &d : blr->deps) {
+                        if (merged.size() >= 8)
                             break;
-                        }
-                    if (!dup)
-                        merged.push_back(std::move(d));
+                        // Индексы строк относятся к матрице Ланцоша: при сжатии
+                        // разворачиваем их обратно в исходные соотношения.
+                        std::vector<u32> dep = lanczos_sge ? sge_expand_dep(core, d)
+                                                           : std::move(d);
+                        if (dep.empty())
+                            continue;
+                        bool dup = false;
+                        for (const auto &e : merged)
+                            if (e == dep) {
+                                dup = true;
+                                break;
+                            }
+                        if (!dup)
+                            merged.push_back(std::move(dep));
+                    }
                 }
             }
             if (!merged.empty()) {
@@ -404,6 +452,9 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             la = solver.solve(std::move(rows), ncols, 8);
         }
         stats.la_seconds += secs(t2, std::chrono::steady_clock::now());
+        if (stop_requested())
+            return std::nullopt;
+
         say("GNFS: СЛАУ: зависимостей " + std::to_string(la.deps.size()) + " за "
             + std::to_string(static_cast<u64>(stats.la_seconds)) + " с");
         if (la.deps.empty()) {

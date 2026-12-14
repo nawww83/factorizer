@@ -30,6 +30,247 @@ struct LaResult
     size_t core_cols = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Сжатие матрицы перед линейной алгеброй: синглетоны + SGE-слияние столбцов
+// веса 2. Результат — те же строки/истории, но без строк, которые заведомо не
+// могут дать зависимость. Используется и плотной СЛАУ (Gf2Solver), и блочным
+// Ланцошем (см. driver.hpp): без сжатия Ланцош получает вдвое большую матрицу,
+// а его зависимости — вдвое более плотные (медленный sqrt).
+// ---------------------------------------------------------------------------
+struct SgeStage
+{
+    std::vector<std::vector<u32>> cols;       // по строке: столбцы
+    std::vector<std::vector<u32>> hist;       // по строке: исходные строки
+    std::vector<char> live;                   // строка ещё в игре
+    std::map<u32, std::vector<u32>> col_rows; // столбец -> строки
+    size_t rows_in = 0;
+    size_t after_singletons = 0;
+    size_t merges = 0;
+};
+
+// Симметрическая разность двух отсортированных списков.
+inline std::vector<u32> sge_sxor(const std::vector<u32> &a, const std::vector<u32> &b)
+{
+    std::vector<u32> out;
+    out.reserve(a.size() + b.size());
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] < b[j]) {
+            out.push_back(a[i++]);
+        } else if (b[j] < a[i]) {
+            out.push_back(b[j++]);
+        } else {
+            ++i;
+            ++j;
+        }
+    }
+    while (i < a.size())
+        out.push_back(a[i++]);
+    while (j < b.size())
+        out.push_back(b[j++]);
+    return out;
+}
+
+inline SgeStage sge_compress(std::vector<std::vector<u32>> rows, u32 ncols)
+{
+    SgeStage st;
+    (void)ncols;
+    size_t dbg_after_singletons = 0, dbg_merges = 0;
+    const u32 R = static_cast<u32>(rows.size());
+    std::vector<std::vector<u32>> cols(R);
+    std::vector<std::vector<u32>> hist(R);
+    std::vector<char> live(R, 0);
+    std::map<u32, std::vector<u32>> col_rows;
+    for (u32 r = 0; r < R; ++r) {
+        cols[r] = std::move(rows[r]);
+        if (cols[r].empty())
+            continue;
+        live[r] = 1;
+        hist[r].push_back(r);
+        for (u32 c : cols[r])
+            col_rows[c].push_back(r);
+    }
+    rows.clear();
+    rows.shrink_to_fit();
+
+    // Убирает ВСЕ вхождения строки r в столбец c (дубликаты возникают при
+    // повторном переиндексировании слитой строки).
+    auto drop_from_col = [&](u32 c, u32 r) {
+        auto it = col_rows.find(c);
+        if (it == col_rows.end())
+            return;
+        auto &v = it->second;
+        v.erase(std::remove(v.begin(), v.end(), r), v.end());
+        if (v.empty())
+            col_rows.erase(it);
+    };
+
+    auto remove_row = [&](u32 r) {
+        if (!live[r])
+            return;
+        for (u32 c : cols[r])
+            drop_from_col(c, r);
+        live[r] = 0;
+        cols[r].clear();
+        hist[r].clear(); // иначе удалённая синглетоном строка попадёт в зависимости
+    };
+
+    // --- синглетоны ----------------------------------------------------
+    auto prune_singletons = [&]() {
+        std::vector<u32> stack;
+        for (const auto &kv : col_rows)
+            if (kv.second.size() == 1)
+                stack.push_back(kv.first);
+        while (!stack.empty()) {
+            const u32 c = stack.back();
+            stack.pop_back();
+            auto it = col_rows.find(c);
+            if (it == col_rows.end() || it->second.size() != 1)
+                continue;
+            const u32 r = it->second.front();
+            std::vector<u32> aff = cols[r];
+            remove_row(r);
+            for (u32 ca : aff) {
+                auto a = col_rows.find(ca);
+                if (a != col_rows.end() && a->second.size() == 1)
+                    stack.push_back(ca);
+            }
+        }
+    };
+    prune_singletons();
+    dbg_after_singletons = 0;
+    for (u32 r = 0; r < R; ++r)
+        if (live[r])
+            ++dbg_after_singletons;
+
+    // --- SGE: строки малого веса ---------------------------------------
+    // Столбец, встречающийся РОВНО в двух строках, позволяет их слить:
+    // r1 <- r1+r2, r2 удаляется, столбец исчезает. Это биекция на
+    // множестве зависимостей (любая зависимость содержит либо обе строки,
+    // либо ни одной), поэтому пространство зависимостей сохраняется, а
+    // заполнение падает.
+    //
+    // ВАЖНО: сливать 3 и более строк в одну нельзя — теряются зависимости,
+    // использующие лишь часть из них (например, пару), и при большом числе
+    // таких слияний ядро вырождается в пустое при том, что зависимости
+    // заведомо есть (строк больше, чем столбцов).
+    for (size_t max_w : {2, 2, 2, 2}) {
+        std::vector<u32> cands;
+        size_t scanned = 0;
+        for (const auto &kv : col_rows) {
+            if ((++scanned & 0xFFF) == 0 && stop_requested())
+                break;
+            if (kv.second.size() >= 2 && kv.second.size() <= max_w)
+                cands.push_back(kv.first);
+        }
+        for (u32 c : cands) {
+            if (stop_requested())
+                break;
+            auto it = col_rows.find(c);
+            if (it == col_rows.end() || it->second.size() < 2
+                || it->second.size() > max_w)
+                continue;
+            // Живые строки столбца. Отметки в col_rows могут содержать уже
+            // удалённые строки (они вычищаются ниже через remove_row).
+            std::vector<u32> rl;
+            for (u32 r : it->second)
+                if (live[r])
+                    rl.push_back(r);
+            if (rl.size() < 2)
+                continue;
+            std::sort(rl.begin(), rl.end(), [&](u32 a, u32 b) {
+                return cols[a].size() < cols[b].size();
+            });
+            const u32 pivot = rl[0];
+            if (cols[pivot].size() > 64)
+                continue;
+            const std::vector<u32> old_cols = cols[pivot];
+            for (size_t k = 1; k < rl.size(); ++k) {
+                const u32 r = rl[k];
+                if (!live[r] || r == pivot)
+                    continue;
+                cols[pivot] = sge_sxor(cols[pivot], cols[r]);
+                hist[pivot] = sge_sxor(hist[pivot], hist[r]);
+                // Удаляем r полностью: иначе его id останется в col_rows и
+                // «мёртвая» строка может быть выбрана опорой следующей
+                // склейки — тогда история живой строки теряется.
+                remove_row(r);
+                ++dbg_merges;
+            }
+            // Перестроить индекс для pivot: убрать по старым столбцам,
+            // добавить по новым.
+            for (u32 oc : old_cols)
+                drop_from_col(oc, pivot);
+            for (u32 nc : cols[pivot])
+                col_rows[nc].push_back(pivot);
+        }
+        prune_singletons();
+    }
+
+    st.cols = std::move(cols);
+    st.hist = std::move(hist);
+    st.live = std::move(live);
+    st.col_rows = std::move(col_rows);
+    st.rows_in = R;
+    st.after_singletons = dbg_after_singletons;
+    st.merges = dbg_merges;
+    return st;
+}
+
+// Сжатое ядро (компактные номера строк): то, что получает блочный Ланцош.
+struct SgeCore
+{
+    std::vector<std::vector<u32>> rows; // строки ядра (по столбцам)
+    std::vector<std::vector<u32>> hist; // строка ядра -> исходные строки
+    std::vector<u32> orig;              // строка ядра -> номер исходной строки
+    size_t cols = 0;
+};
+
+inline SgeCore sge_core(SgeStage &&st)
+{
+    SgeCore core;
+    // Живые столбцы перенумеровываем в компактные номера [0, core.cols):
+    // Ланцош работает по числу столбцов, и «дырки» от выброшенных строк
+    // ломают его проверку «строк больше, чем столбцов».
+    std::map<u32, u32> remap;
+    for (const auto &kv : st.col_rows)
+        remap.emplace(kv.first, static_cast<u32>(remap.size()));
+    core.cols = remap.size();
+    for (const auto &kv : st.col_rows)
+        for (u32 r : kv.second)
+            core.orig.push_back(r);
+    std::sort(core.orig.begin(), core.orig.end());
+    core.orig.erase(std::unique(core.orig.begin(), core.orig.end()), core.orig.end());
+    // Как и в плотной СЛАУ: сначала разреженные строки.
+    std::sort(core.orig.begin(), core.orig.end(), [&](u32 a, u32 b) {
+        return st.cols[a].size() < st.cols[b].size();
+    });
+    core.rows.reserve(core.orig.size());
+    core.hist.reserve(core.orig.size());
+    for (u32 r : core.orig) {
+        std::vector<u32> row = std::move(st.cols[r]);
+        for (u32 &c : row) {
+            const auto it = remap.find(c);
+            c = (it == remap.end()) ? 0 : it->second; // «мёртвых» столбцов быть не должно
+        }
+        core.rows.push_back(std::move(row));
+        core.hist.push_back(std::move(st.hist[r]));
+    }
+    return core;
+}
+
+// Развернуть зависимость, найденную на сжатой матрице, в исходные строки.
+inline std::vector<u32> sge_expand_dep(const SgeCore &core, const std::vector<u32> &dep)
+{
+    std::vector<u32> acc;
+    for (u32 ci : dep) {
+        if (ci >= core.hist.size())
+            continue;
+        acc = sge_sxor(acc, core.hist[ci]);
+    }
+    return acc;
+}
+
 class Gf2Solver
 {
 public:
@@ -39,160 +280,18 @@ public:
     LaResult solve(std::vector<std::vector<u32>> rows, u32 ncols_in, size_t max_deps)
     {
         LaResult res;
-        size_t dbg_after_singletons = 0, dbg_merges = 0;
         res.rows = rows.size();
         res.cols = ncols_in;
         if (rows.size() <= 1)
             return res;
 
-        const u32 R = static_cast<u32>(rows.size());
-        std::vector<std::vector<u32>> cols(R);
-        std::vector<std::vector<u32>> hist(R);
-        std::vector<char> live(R, 0);
-        std::map<u32, std::vector<u32>> col_rows;
-        for (u32 r = 0; r < R; ++r) {
-            cols[r] = std::move(rows[r]);
-            if (cols[r].empty())
-                continue;
-            live[r] = 1;
-            hist[r].push_back(r);
-            for (u32 c : cols[r])
-                col_rows[c].push_back(r);
-        }
-        rows.clear();
-        rows.shrink_to_fit();
-
-        // Убирает ВСЕ вхождения строки r в столбец c (дубликаты возникают при
-        // повторном переиндексировании слитой строки).
-        auto drop_from_col = [&](u32 c, u32 r) {
-            auto it = col_rows.find(c);
-            if (it == col_rows.end())
-                return;
-            auto &v = it->second;
-            v.erase(std::remove(v.begin(), v.end(), r), v.end());
-            if (v.empty())
-                col_rows.erase(it);
-        };
-
-        auto remove_row = [&](u32 r) {
-            if (!live[r])
-                return;
-            for (u32 c : cols[r])
-                drop_from_col(c, r);
-            live[r] = 0;
-            cols[r].clear();
-            hist[r].clear(); // иначе удалённая синглетоном строка попадёт в зависимости
-        };
-
-        // Симметрическая разность двух отсортированных списков.
-        static auto sxor = [](const std::vector<u32> &a, const std::vector<u32> &b) {
-            std::vector<u32> out;
-            out.reserve(a.size() + b.size());
-            size_t i = 0, j = 0;
-            while (i < a.size() && j < b.size()) {
-                if (a[i] < b[j])
-                    out.push_back(a[i++]);
-                else if (b[j] < a[i])
-                    out.push_back(b[j++]);
-                else {
-                    ++i;
-                    ++j;
-                }
-            }
-            while (i < a.size())
-                out.push_back(a[i++]);
-            while (j < b.size())
-                out.push_back(b[j++]);
-            return out;
-        };
-
-        // --- синглетоны ----------------------------------------------------
-        auto prune_singletons = [&]() {
-            std::vector<u32> stack;
-            for (const auto &kv : col_rows)
-                if (kv.second.size() == 1)
-                    stack.push_back(kv.first);
-            while (!stack.empty()) {
-                const u32 c = stack.back();
-                stack.pop_back();
-                auto it = col_rows.find(c);
-                if (it == col_rows.end() || it->second.size() != 1)
-                    continue;
-                const u32 r = it->second.front();
-                std::vector<u32> aff = cols[r];
-                remove_row(r);
-                for (u32 ca : aff) {
-                    auto a = col_rows.find(ca);
-                    if (a != col_rows.end() && a->second.size() == 1)
-                        stack.push_back(ca);
-                }
-            }
-        };
-        prune_singletons();
-        dbg_after_singletons = 0;
-        for (u32 r = 0; r < R; ++r)
-            if (live[r])
-                ++dbg_after_singletons;
-
-        // --- SGE: строки малого веса ---------------------------------------
-        // Столбец, встречающийся РОВНО в двух строках, позволяет их слить:
-        // r1 <- r1+r2, r2 удаляется, столбец исчезает. Это биекция на
-        // множестве зависимостей (любая зависимость содержит либо обе строки,
-        // либо ни одной), поэтому пространство зависимостей сохраняется, а
-        // заполнение падает.
-        //
-        // ВАЖНО: сливать 3 и более строк в одну нельзя — теряются зависимости,
-        // использующие лишь часть из них (например, пару), и при большом числе
-        // таких слияний ядро вырождается в пустое при том, что зависимости
-        // заведомо есть (строк больше, чем столбцов).
-        for (size_t max_w : {2, 2, 2, 2}) {
-            std::vector<u32> cands;
-            for (const auto &kv : col_rows)
-                if (kv.second.size() >= 2 && kv.second.size() <= max_w)
-                    cands.push_back(kv.first);
-            for (u32 c : cands) {
-                if (stop_requested())
-                    break;
-                auto it = col_rows.find(c);
-                if (it == col_rows.end() || it->second.size() < 2
-                    || it->second.size() > max_w)
-                    continue;
-                // Живые строки столбца. Отметки в col_rows могут содержать уже
-                // удалённые строки (они вычищаются ниже через remove_row).
-                std::vector<u32> rl;
-                for (u32 r : it->second)
-                    if (live[r])
-                        rl.push_back(r);
-                if (rl.size() < 2)
-                    continue;
-                std::sort(rl.begin(), rl.end(), [&](u32 a, u32 b) {
-                    return cols[a].size() < cols[b].size();
-                });
-                const u32 pivot = rl[0];
-                if (cols[pivot].size() > 64)
-                    continue;
-                const std::vector<u32> old_cols = cols[pivot];
-                for (size_t k = 1; k < rl.size(); ++k) {
-                    const u32 r = rl[k];
-                    if (!live[r] || r == pivot)
-                        continue;
-                    cols[pivot] = sxor(cols[pivot], cols[r]);
-                    hist[pivot] = sxor(hist[pivot], hist[r]);
-                    // Удаляем r полностью: иначе его id останется в col_rows и
-                    // «мёртвая» строка может быть выбрана опорой следующей
-                    // склейки — тогда история живой строки теряется.
-                    remove_row(r);
-                    ++dbg_merges;
-                }
-                // Перестроить индекс для pivot: убрать по старым столбцам,
-                // добавить по новым.
-                for (u32 oc : old_cols)
-                    drop_from_col(oc, pivot);
-                for (u32 nc : cols[pivot])
-                    col_rows[nc].push_back(pivot);
-            }
-            prune_singletons();
-        }
+        SgeStage stage = sge_compress(std::move(rows), ncols_in);
+        const u32 R = static_cast<u32>(stage.rows_in);
+        const size_t dbg_after_singletons = stage.after_singletons;
+        const size_t dbg_merges = stage.merges;
+        auto &cols = stage.cols;
+        auto &hist = stage.hist;
+        auto &col_rows = stage.col_rows;
 
         if (status_cb)
             status_cb("GNFS: СЛАУ: после синглетонов " + std::to_string(dbg_after_singletons)
@@ -264,7 +363,7 @@ public:
         std::vector<u32> used;  // запись исключений текущей строки
         const auto t0 = std::chrono::steady_clock::now();
         for (size_t ord = 0; ord < core.size(); ++ord) {
-            if ((ord & 0xFF) == 0 && stop_requested())
+            if ((ord & 0x7) == 0 && stop_requested())
                 break;
             if (status_cb && (ord & 0x3FFF) == 0 && ord > 0) {
                 const double secs =

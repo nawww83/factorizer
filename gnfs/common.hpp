@@ -22,6 +22,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <numbers>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
@@ -755,6 +756,7 @@ struct PolyModel
     // квадрат в Z[alpha] обязан быть положительным при каждом действительном
     // вложении.
     std::vector<long double> real_roots;
+    double alpha = 0.0; // alpha(f) Альберта—Мёрфи (диагностика и выбор)
 };
 
 // Значение однородного полинома F(a,b) = sum c_i a^i b^(d-i).
@@ -786,6 +788,43 @@ inline T eval_homogeneous(const std::vector<T> &coeffs, int64_t a, uint32_t b, b
     return negv - pos;
 }
 
+// α(f) Альберта—Мёрфи: поправка на делимость значений полинома малыми
+// простыми. Если f имеет много корней по модулю p, значения чаще делятся на p,
+// «хвостовая» часть нормы меньше и гладких значений больше. Формула
+//   alpha(f) = sum_{p<=pmax} (1/(p-1) - n_p*p/(p^2-1)) * ln p,
+// где n_p — число корней f по модулю p (прямой перебор). Отрицательная alpha
+// означает, что полином лучше среднего.
+template <typename T>
+inline double poly_alpha(const std::vector<T> &coeffs, u32 pmax = 64)
+{
+    double alpha = 0.0;
+    std::vector<u32> cm(coeffs.size());
+    for (u32 p = 2; p <= pmax; ++p) {
+        bool is_p = true;
+        for (u32 d = 2; d * d <= p; ++d)
+            if (p % d == 0) {
+                is_p = false;
+                break;
+            }
+        if (!is_p)
+            continue;
+        for (size_t i = 0; i < coeffs.size(); ++i)
+            cm[i] = ::bignum::ops::rem_u32(coeffs[i], p);
+        u32 roots = 0;
+        for (u32 x = 0; x < p; ++x) {
+            u64 v = 0;
+            for (size_t i = coeffs.size(); i-- > 0;)
+                v = (v * x + cm[i]) % p;
+            if (v == 0)
+                ++roots;
+        }
+        const double pd = static_cast<double>(p);
+        alpha += (1.0 / (pd - 1.0) - static_cast<double>(roots) * pd / (pd * pd - 1.0))
+                 * std::log(pd);
+    }
+    return alpha;
+}
+
 template <typename T>
 inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
                                       std::function<void(const std::string &)> status_cb)
@@ -803,7 +842,10 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     if (m_lo >= m_hi)
         m_lo = (m_hi > T(4)) ? m_hi - T(m_hi / T(16)) : T(2);
 
-    constexpr int kCandidates = 64;
+    // 64 кандидатов было мало: шаг по m получался ~m/64, и хорошие полиномы с
+    // отрицательной alpha проскакивали. 256 — тот же порядок работы (оценка
+    // норм ~ мс), но перебор плотнее.
+    constexpr int kCandidates = 256;
     const T step = (m_hi > m_lo)
                        ? ::bignum::ops::div_q(m_hi - m_lo, T(kCandidates > 1 ? kCandidates - 1 : 1))
                        : T(0);
@@ -846,12 +888,18 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
         }
         score /= std::max(1, cnt);
 
+        // Комбинированная метрика: средний размер норм (биты) + поправка
+        // Альберта—Мёрфи (ната -> биты). alpha < 0 улучшает оценку.
+        const double alpha = poly_alpha(coeffs, 64);
+        score += alpha / std::numbers::ln2;
+
         // Лёгкий штрих за меньший старший коэффициент (m ближе к m_hi).
         if (score < best_score) {
             best_score = score;
             best.d = d;
             best.m = m;
             best.coeffs = std::move(coeffs);
+            best.alpha = alpha;
             found = true;
         }
     }
@@ -905,10 +953,26 @@ struct AFBEntry
     u16 logp;
 };
 
+// Степень малого простого p^k <= bound. Решето участвует только первыми
+// степенями, поэтому у гладкого числа с 2^10 * 3^6 * 5^4 в логарифм попадает
+// log2(2)+log2(3)+log2(5) ~ 5 бит вместо 26, и такие числа не добирают порог
+// (приходилось держать запас kSlackBits). Точные показатели всё равно считает
+// пробное деление в make_relation, степени нужны только для правдоподобных логов.
+struct FbPower
+{
+    u32 p = 0;    // простое
+    u32 mod = 0;  // p^k
+    u32 root = 0; // корень f по модулю p^k (для рациональной стороны 0)
+    u16 logp = 0; // log2(p), как у первой степени
+    u32 base = 0; // индекс первой степени в FactorBase::rat/alg
+};
+
 struct FactorBase
 {
     std::vector<RFBEntry> rat;
     std::vector<AFBEntry> alg;
+    // Степени малых простых (см. FbPower), отдельными списками по сторонам.
+    std::vector<FbPower> pp_rat, pp_alg;
     // (q, s): квадратичный характер для q, где f(s) == 0 (mod q).
     std::vector<std::pair<u32, u32>> qcb;
 };
@@ -985,6 +1049,60 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
     std::sort(fb.alg.begin(), fb.alg.end(), [](const AFBEntry &x, const AFBEntry &y) {
         return (x.p != y.p) ? (x.p < y.p) : (x.r < y.r);
     });
+
+    // --- степени малых простых -------------------------------------------
+    // Для решета: за каждую копию p в норме накапливается log2(p).
+    constexpr u32 kPPBound = 1000;
+    const size_t ncoef = model.coeffs.size();
+    // f(x) mod m по схеме Горнера (m < 2^32).
+    auto eval_mod = [&](u64 x, u64 m) {
+        u64 v = 0;
+        for (size_t i = ncoef; i-- > 0;) {
+            v = (v * x + ::bignum::ops::rem_u32(model.coeffs[i], static_cast<u32>(m))) % m;
+        }
+        return v;
+    };
+
+    for (u32 i = 0; i < fb.rat.size() && fb.rat[i].p <= kPPBound; ++i) {
+        const u32 p = fb.rat[i].p;
+        u64 q = static_cast<u64>(p) * p;
+        while (q <= params.bound_rat && q <= 0xFFFFFFFFull) {
+            fb.pp_rat.push_back({p, static_cast<u32>(q), 0, fb.rat[i].logp, i});
+            q *= p;
+        }
+    }
+
+    for (u32 i = 0; i < fb.alg.size() && fb.alg[i].p <= kPPBound; ++i) {
+        const u32 p = fb.alg[i].p;
+        const u32 r0 = fb.alg[i].r;
+        // f'(r0) mod p: при 0 корень кратный, поднимать нельзя.
+        u64 dv = 0;
+        for (size_t k = ncoef; k-- > 1;) {
+            dv = (dv * r0
+                  + static_cast<u64>(k) * ::bignum::ops::rem_u32(model.coeffs[k], p))
+                 % p;
+        }
+        if (dv == 0) {
+            continue;
+        }
+        const u64 inv_dv = inv_mod64(dv, p);
+        u64 q = p;
+        u64 r = r0;
+        while (q <= 0xFFFFFFFFull / p) {
+            const u64 q2 = q * p;
+            if (q2 > params.bound_alg) {
+                break;
+            }
+            // r + t*q — корень по модулю q*p, где t = -(f(r)/q) * f'(r)^{-1}
+            // (mod p). f(r) делится на q по индукции.
+            const u64 fr = eval_mod(r, q2);
+            const u64 t = (p - (fr / q) % p * inv_dv % p) % p;
+            r += t * q;
+            q = q2;
+            fb.pp_alg.push_back({p, static_cast<u32>(q), static_cast<u32>(r),
+                                 fb.alg[i].logp, i});
+        }
+    }
 
     // Квадратичные характеры: простые q > баз, для которых у f есть корень s
     // с f'(s) != 0 mod q.
