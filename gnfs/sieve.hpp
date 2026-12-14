@@ -147,6 +147,181 @@ struct U256
     }
 };
 
+// --- специальное решето (special-q): целочисленная решётка ------------------
+//
+// Идеал (q, alpha - s) задаёт решётку L = {(a,b) : a = s*b (mod q)} с
+// определителем q. Базис {(q,0),(s,1)} приводится по Гауссу к короткому
+// базису (V1,V2); точки (a,b) = u*V1 + v*V2, и мы просеиваем прямоугольник в
+// (u,v). Для каждого простого p факторной базы и его корня r условие
+// p | F(a,b) (или p | a - b*m) линейно по (u,v): c1*u + c2*v = 0 (mod p).
+struct SqBasis
+{
+    i64 a1 = 0, b1 = 0; // V1
+    i64 a2 = 0, b2 = 0; // V2, |a1,b2 - a2,b1| = q
+};
+
+inline __int128 sq_norm2(i64 a, i64 b)
+{
+    return static_cast<__int128>(a) * a + static_cast<__int128>(b) * b;
+}
+
+// Приведение базиса решётки по Гауссу (Лагранжу).
+inline void sq_gauss(i64 &a1, i64 &b1, i64 &a2, i64 &b2)
+{
+    for (int it = 0; it < 200; ++it) {
+        if (sq_norm2(a1, b1) > sq_norm2(a2, b2)) {
+            std::swap(a1, a2);
+            std::swap(b1, b2);
+        }
+        const __int128 n1 = sq_norm2(a1, b1);
+        if (n1 == 0)
+            break;
+        const __int128 dot = static_cast<__int128>(a1) * a2
+                             + static_cast<__int128>(b1) * b2;
+        i64 mu;
+        if (dot >= 0)
+            mu = static_cast<i64>((dot + n1 / 2) / n1);
+        else
+            mu = -static_cast<i64>((-dot + n1 / 2) / n1);
+        if (mu == 0)
+            break;
+        a2 -= mu * a1;
+        b2 -= mu * b1;
+    }
+}
+
+inline SqBasis sq_reduce(u32 q, u32 s)
+{
+    i64 a1 = q, b1 = 0, a2 = s, b2 = 1;
+    sq_gauss(a1, b1, a2, b2);
+    return SqBasis{a1, b1, a2, b2};
+}
+
+// Перечислить все целочисленные точки решётки x*V1 + y*V2 в осях (u,v).
+// Ограничивающий прямоугольник в (i,j) имеет площадь ~ площади области / |det|,
+// поэтому для больших p перебор почти пустой (в отличие от сканирования строк).
+template <typename F>
+inline void sq_enum_lattice(i64 x1, i64 y1, i64 x2, i64 y2, i64 u_lo, i64 u_hi,
+                            i64 v_lo, i64 v_hi, F &&mark)
+{
+    const i64 det = x1 * y2 - x2 * y1; // = +-p
+    if (det == 0)
+        return;
+    const double idet = 1.0 / static_cast<double>(det);
+    double imin = 1e18, imax = -1e18, jmin = 1e18, jmax = -1e18;
+    const i64 us[2] = {u_lo, u_hi};
+    const i64 vs[2] = {v_lo, v_hi};
+    for (i64 u : us) {
+        for (i64 v : vs) {
+            const double i = (static_cast<double>(u) * y2
+                              - static_cast<double>(v) * x2)
+                             * idet;
+            const double j = (-static_cast<double>(u) * y1
+                              + static_cast<double>(v) * x1)
+                             * idet;
+            imin = std::min(imin, i);
+            imax = std::max(imax, i);
+            jmin = std::min(jmin, j);
+            jmax = std::max(jmax, j);
+        }
+    }
+    const i64 i0 = static_cast<i64>(std::floor(imin)) - 2;
+    const i64 i1 = static_cast<i64>(std::ceil(imax)) + 2;
+    const i64 j0 = static_cast<i64>(std::floor(jmin)) - 2;
+    const i64 j1 = static_cast<i64>(std::ceil(jmax)) + 2;
+    for (i64 i = i0; i <= i1; ++i) {
+        const i64 ua = i * x1, va = i * y1;
+        for (i64 j = j0; j <= j1; ++j) {
+            const i64 u = ua + j * x2;
+            const i64 v = va + j * y2;
+            if (u >= u_lo && u <= u_hi && v >= v_lo && v <= v_hi)
+                mark(u, v);
+        }
+    }
+}
+
+// Построить сокращённый базис решений c1*u + c2*v = 0 (mod p) и перечислить
+// точки решётки в прямоугольнике [u_lo,u_hi] x [v_lo,v_hi].
+template <typename F>
+inline void sq_each_congruence(u32 p, u32 c1, u32 c2, i64 u_lo, i64 u_hi, i64 v_lo,
+                               i64 v_hi, F &&mark)
+{
+    i64 x1, y1, x2, y2;
+    if (c1 != 0) {
+        const u32 inv = static_cast<u32>(inv_mod64(c1, p));
+        const u32 k = static_cast<u32>((static_cast<u64>(p)
+                                        - static_cast<u64>(c2) * inv % p)
+                                       % p);
+        // (p,0) и (k,1): определитель p, c1*k + c2 = 0 (mod p)
+        x1 = p, y1 = 0, x2 = k, y2 = 1;
+    } else if (c2 != 0) {
+        // v = 0 (mod p), u произвольно
+        x1 = 1, y1 = 0, x2 = 0, y2 = p;
+    } else {
+        return; // p | q: вся решётка (возможно только при p = q)
+    }
+    sq_gauss(x1, y1, x2, y2);
+    sq_enum_lattice(x1, y1, x2, y2, u_lo, u_hi, v_lo, v_hi,
+                    std::forward<F>(mark));
+}
+
+// Простые в [lo,hi] сегментированным решетом (для диапазона special-q).
+inline std::vector<u32> sq_primes(u32 lo, u32 hi)
+{
+    std::vector<u32> out;
+    if (hi < lo || lo < 2)
+        lo = 2;
+    const u32 seg = 1u << 18;
+    std::vector<u32> base = ::u128::utils::primes(static_cast<unsigned>(
+        std::min<u64>(65536, static_cast<u64>(std::sqrt(static_cast<double>(hi))) + 2)));
+    std::vector<u8> mark;
+    for (u64 s0 = lo; s0 <= hi; s0 += seg) {
+        const u64 s1 = std::min<u64>(static_cast<u64>(hi), s0 + seg - 1);
+        const u32 len = static_cast<u32>(s1 - s0 + 1);
+        mark.assign(len, 1);
+        for (u32 p : base) {
+            if (static_cast<u64>(p) * p > s1)
+                break;
+            u64 st = std::max<u64>(static_cast<u64>(p) * p,
+                                   ((s0 + p - 1) / p) * static_cast<u64>(p));
+            for (u64 x = st; x <= s1; x += p)
+                mark[static_cast<u32>(x - s0)] = 0;
+        }
+        for (u32 k = 0; k < len; ++k) {
+            const u64 x = s0 + k;
+            if (mark[k] && x >= 2)
+                out.push_back(static_cast<u32>(x));
+        }
+    }
+    return out;
+}
+
+// Настройки special-q (переопределяются переменными окружения для замеров).
+struct SqCfg
+{
+    int alp = 0;     // допустимых больших простых в алгебраическом остатке
+    int rlp = 0;     // допустимых больших простых в рациональном остатке
+    i64 amul = 64;   // во сколько раз область special-q шире линейного решета
+    i64 maxbox = 1 << 16; // предел числа ячеек (u,v) на поток
+};
+
+inline const SqCfg &sq_cfg()
+{
+    static const SqCfg c = [] {
+        SqCfg c;
+        if (const char *s = std::getenv("GNFS_SQ_ALP"))
+            c.alp = std::atoi(s);
+        if (const char *s = std::getenv("GNFS_SQ_RLP"))
+            c.rlp = std::atoi(s);
+        if (const char *s = std::getenv("GNFS_SQ_AMUL"))
+            c.amul = std::strtoll(s, nullptr, 10);
+        if (const char *s = std::getenv("GNFS_SQ_MAXBOX"))
+            c.maxbox = std::strtoll(s, nullptr, 10);
+        return c;
+    }();
+    return c;
+}
+
 template <typename T>
 class GnfsSieve
 {
@@ -198,6 +373,50 @@ public:
             workers.emplace_back([this, t]() {
                 ::bignum::cpu::pin_current_thread(t);
                 worker();
+            });
+        }
+        for (auto &w : workers)
+            if (w.joinable())
+                w.join();
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        std::vector<Relation> out;
+        out.swap(m_relations);
+        return out;
+    }
+
+    // --- специальное решето (special-q, алгебраическая сторона) -------------
+    // Перебирает простые q в [q_lo,q_hi], для каждого корня s полинома по модулю
+    // q решёт по решётке идеала (q,s). Возвращает соотношения, где этот идеал
+    // вынесен в lp_alg (ключ alg_lp_key(q,s)); фильтр больших простых потом
+    // склеивает их между собой.
+    std::vector<Relation> run_special_q(size_t target_rows, u32 q_lo, u32 q_hi,
+                                        std::function<void(const std::string &)> status_cb)
+    {
+        m_target = target_rows;
+        m_status_cb = status_cb;
+        m_start = std::chrono::steady_clock::now();
+        m_last_status = m_start;
+        m_done.store(false);
+        m_stat_hot.store(0);
+        m_stat_accepted.store(0);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_relations.clear();
+            m_seen.clear();
+        }
+
+        if (q_hi < q_lo)
+            q_hi = q_lo;
+        std::vector<u32> primes = sq_primes(q_lo, q_hi);
+        std::atomic<size_t> next{0};
+        const u32 nthreads = std::max(1u, ::bignum::cpu::worker_thread_count());
+        std::vector<std::thread> workers;
+        workers.reserve(nthreads);
+        for (u32 t = 0; t < nthreads; ++t) {
+            workers.emplace_back([this, t, &primes, &next]() {
+                ::bignum::cpu::pin_current_thread(t);
+                sq_worker(primes, next);
             });
         }
         for (auto &w : workers)
@@ -315,11 +534,13 @@ private:
     }
 
     bool finish_cofactor(u64 rem, u64 lp, u64 fb_bound,
-                         std::vector<std::pair<u32, u16>> &out) const
+                         std::vector<std::pair<u32, u16>> &out, int max_lp = 2) const
     {
         out.clear();
         if (rem <= 1)
             return rem == 1;
+        if (max_lp <= 0)
+            return false; // требуется полная гладкость (0 больших простых)
         if (lp > 0x7FFFFFFFull)
             lp = 0x7FFFFFFFull;
         const u64 lp2 = lp * lp;
@@ -332,6 +553,11 @@ private:
             out.push_back({static_cast<u32>(rem), 1});
             return true;
         }
+        // rem > lp: остаётся не меньше двух простых. Для special-q разрешаем не
+        // более одного большого простого — иначе получаются 3-LP соотношения,
+        // которые почти не склеиваются фильтром.
+        if (max_lp < 2)
+            return false;
         // rem > lp: простое не годится (его значение больше lp).
         if (is_probable_prime2(rem))
             return false;
@@ -355,11 +581,12 @@ private:
     }
 
     bool finish_alg_cofactor(u64 rem, u64 lp, u64 fb_bound, i64 a, u32 b,
-                             std::vector<std::pair<u64, u16>> &out) const
+                             std::vector<std::pair<u64, u16>> &out,
+                             int max_lp = 2) const
     {
         out.clear();
         std::vector<std::pair<u32, u16>> plain;
-        if (!finish_cofactor(rem, lp, fb_bound, plain))
+        if (!finish_cofactor(rem, lp, fb_bound, plain, max_lp))
             return false;
         const u64 a_mod_q_base = static_cast<u64>(a < 0 ? -static_cast<u64>(a) : static_cast<u64>(a));
         for (const auto &e : plain) {
@@ -513,6 +740,73 @@ private:
         return true;
     }
 
+    // Соотношение из special-q решета: в норме F(a,b) заранее известен простой
+    // идеал (q,s), его степень выносится отдельно (ключ идеала — LP алгебры).
+    bool make_relation_sq(i64 a, u32 b, u32 q, u32 s, const std::vector<U256> &w,
+                          const std::vector<u32> &rat_hits,
+                          const std::vector<u32> &alg_hits, Relation &out) const
+    {
+        out = Relation{};
+
+        unsigned __int128 rrem = 0;
+        bool rat_neg = false;
+        if (!rational_norm(a, b, rrem, rat_neg))
+            return false;
+        for (u32 idx : rat_hits) {
+            const u32 p = m_fb.rat[idx].p;
+            u16 cnt = 0;
+            while ((rrem % p) == 0) {
+                rrem /= p;
+                ++cnt;
+                if (cnt > 64)
+                    break;
+            }
+            if (cnt) {
+                out.rat_idx.push_back(idx);
+                out.rat_pow.push_back(cnt);
+            }
+        }
+        if ((rrem >> 64) != 0)
+            return false;
+        if (!finish_cofactor(static_cast<u64>(rrem), m_params.lp_rat, m_rat_bound,
+                             out.lp_rat, sq_cfg().rlp))
+            return false;
+
+        U256 rem256;
+        bool alg_neg = false;
+        if (!algebraic_norm(a, w, rem256, alg_neg))
+            return false;
+        u16 qexp = 0;
+        while (qexp < 64 && rem256.try_div_u32(q))
+            ++qexp;
+        if (qexp == 0)
+            return false; // точка не из решётки идеала (q,s)
+        for (u32 idx : alg_hits) {
+            const u32 p = m_fb.alg[idx].p;
+            u16 cnt = 0;
+            while (cnt < 64 && rem256.try_div_u32(p))
+                ++cnt;
+            if (cnt) {
+                out.alg_idx.push_back(idx);
+                out.alg_pow.push_back(cnt);
+            }
+        }
+        if (!rem256.fits_u64())
+            return false;
+        if (!finish_alg_cofactor(rem256.low64(), m_params.lp_alg, m_alg_bound, a, b,
+                                 out.lp_alg, sq_cfg().alp))
+            return false;
+
+        out.lp_alg.push_back({alg_lp_key(q, s), qexp});
+        std::sort(out.lp_alg.begin(), out.lp_alg.end(),
+                  [](const auto &x, const auto &y) { return x.first < y.first; });
+
+        out.ab.push_back({a, b});
+        out.rat_neg = rat_neg;
+        out.alg_neg = alg_neg;
+        return true;
+    }
+
     void report_status(u32 b)
     {
         if (!m_status_cb)
@@ -544,6 +838,269 @@ private:
         m_status_cb("GNFS: решето: " + std::to_string(have) + " / "
                     + std::to_string(m_target) + " соотношений, b=" + std::to_string(b) + ", "
                     + std::to_string(static_cast<u64>(rate)) + " строк/с, горячих "
+                    + std::to_string(m_stat_hot.load()) + ", принято "
+                    + std::to_string(m_stat_accepted.load()));
+    }
+
+    // --- специальное решето (алгебраические special-q) ----------------------
+    struct SqCtx
+    {
+        std::vector<u16> ratv, algv;
+        std::vector<u8> hotmark;
+        std::vector<u32> hotid;
+        std::vector<u32> hot;
+        std::vector<std::vector<u32>> buckets;
+        std::vector<Relation> local;
+        std::vector<U256> weights;
+    };
+
+    static u32 sq_mod(i64 x, u32 p)
+    {
+        i64 m = x % static_cast<i64>(p);
+        if (m < 0)
+            m += p;
+        return static_cast<u32>(m);
+    }
+
+    void sq_worker(const std::vector<u32> &primes, std::atomic<size_t> &next)
+    {
+        SqCtx ctx;
+        while (!m_done.load(std::memory_order_relaxed) && !stop_requested()) {
+            const size_t qi = next.fetch_add(1, std::memory_order_relaxed);
+            if (qi >= primes.size())
+                break;
+            const u32 q = primes[qi];
+            std::vector<u32> cm(m_model.coeffs.size());
+            for (size_t i = 0; i < cm.size(); ++i)
+                cm[i] = static_cast<u32>(::bignum::ops::rem_u32(m_model.coeffs[i], q));
+            auto roots = poly_roots_mod_p(cm, q);
+            for (u32 s : roots) {
+                // Простой корень: f'(s) != 0 (q неразветвлён).
+                u64 dv = 0;
+                for (size_t i = cm.size(); i-- > 1;)
+                    dv = (dv * s + static_cast<u64>(i) * cm[i]) % q;
+                if (dv == 0)
+                    continue;
+                sq_run_q(q, s, ctx);
+                if (m_done.load(std::memory_order_relaxed) || stop_requested())
+                    break;
+            }
+            sq_report(q);
+        }
+    }
+
+    void sq_run_q(u32 q, u32 s, SqCtx &ctx)
+    {
+        const SqBasis B = sq_reduce(q, s);
+        // Область special-q берём заметно шире линейного решета: на один q нужно
+        // несколько соотношений, иначе идеал (q,s) не с чем склеить в фильтре.
+        // Чем шире область, тем больше точек решётки ~ area/q на один q.
+        const i64 A_lim =
+            static_cast<i64>(m_params.sieve_A) * std::max<i64>(1, sq_cfg().amul);
+        const i64 B_lim = A_lim; // область держим квадратной
+        const auto iabs = [](i64 x) { return x < 0 ? -x : x; };
+        const i64 M = std::max<i64>({iabs(B.a1), iabs(B.b1), iabs(B.a2), iabs(B.b2), 1});
+        i64 U = std::max<i64>(1, A_lim / M);
+        i64 V = std::max<i64>(1, B_lim / M);
+        const i64 kMaxBox = sq_cfg().maxbox;
+        while ((2 * U + 1) * (2 * V + 1) > kMaxBox) {
+            if (U >= V)
+                --U;
+            else
+                --V;
+            if (U < 1 && V < 1)
+                break;
+        }
+        U = std::max<i64>(1, U);
+        V = std::max<i64>(1, V);
+
+        const i64 u_lo = -U, u_hi = U, v_lo = -V, v_hi = V;
+        const i64 Du = u_hi - u_lo + 1;
+        const i64 Dv = v_hi - v_lo + 1;
+        const size_t cells = static_cast<size_t>(Du * Dv);
+        ctx.ratv.assign(cells, 0);
+        ctx.algv.assign(cells, 0);
+        ctx.hotmark.assign(cells, 0);
+        ctx.hotid.assign(cells, 0);
+        ctx.hot.clear();
+        auto pos = [&](i64 u, i64 v) {
+            return static_cast<size_t>((v - v_lo) * Du + (u - u_lo));
+        };
+
+        // --- проход 1: логи ---
+        for (u32 i = 0; i < m_fb.rat.size(); ++i) {
+            const u32 p = m_fb.rat[i].p;
+            const u32 r = m_rat_m_mod[i];
+            const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
+            const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
+            const u16 lp = m_fb.rat[i].logp;
+            sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi,
+                               [&](i64 u, i64 v) { ctx.ratv[pos(u, v)] += lp; });
+        }
+        for (u32 i = 0; i < m_fb.alg.size(); ++i) {
+            const u32 p = m_fb.alg[i].p;
+            const u32 r = m_fb.alg[i].r;
+            const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
+            const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
+            const u16 lp = m_fb.alg[i].logp;
+            sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi,
+                               [&](i64 u, i64 v) { ctx.algv[pos(u, v)] += lp; });
+        }
+
+        // --- горячие позиции ---
+        const double lpq = std::log2(static_cast<double>(q));
+        // Остаток после деления на q может содержать ещё до alp больших простых
+        // на алгебраической стороне и до rlp на рациональной. Порог ослабляем
+        // ровно на столько же, чтобы не терять такие соотношения.
+        const double lpa2 =
+            static_cast<double>(sq_cfg().alp) * std::log2(static_cast<double>(m_params.lp_alg));
+        const double lpr2 =
+            static_cast<double>(sq_cfg().rlp) * std::log2(static_cast<double>(m_params.lp_rat));
+        const double slack = static_cast<double>(kSlackBits + 3);
+        const i64 usamp[3] = {u_lo, (u_lo + u_hi) / 2, u_hi};
+        for (i64 rv = 0; rv < Dv; ++rv) {
+            const i64 v = v_lo + rv;
+            long double minr = 1e300L, mina = 1e300L;
+            for (int t = 0; t < 3; ++t) {
+                const i64 a = usamp[t] * B.a1 + v * B.a2;
+                i64 b = usamp[t] * B.b1 + v * B.b2;
+                if (b <= 0)
+                    b = 1;
+                const long double rv2 = std::fabs(static_cast<long double>(a)
+                                                  - static_cast<long double>(b) * m_ld_m);
+                minr = std::min(minr, rv2);
+                long double av = 0.0L;
+                eval_alg_ld(a, static_cast<u32>(b), av);
+                mina = std::min(mina, std::fabs(av));
+            }
+            const double lgr = std::log2(static_cast<double>(minr) + 1.0);
+            const double lga = std::log2(static_cast<double>(mina) + 1.0);
+            const int rat_thr = std::max(
+                0, static_cast<int>(std::lround((lgr - lpr2 - slack)
+                                                * static_cast<double>(kLogScale))));
+            const int alg_thr = std::max(
+                0, static_cast<int>(std::lround((lga - lpq - lpa2 - slack)
+                                                * static_cast<double>(kLogScale))));
+            for (i64 cu = 0; cu < Du; ++cu) {
+                const size_t idx = static_cast<size_t>(rv * Du + cu);
+                if (ctx.ratv[idx] < rat_thr || ctx.algv[idx] < alg_thr)
+                    continue;
+                const i64 u = u_lo + cu;
+                const i64 a = u * B.a1 + v * B.a2;
+                const i64 b = u * B.b1 + v * B.b2;
+                if (a == 0 || b <= 0 || b > B_lim || a < -A_lim || a > A_lim)
+                    continue;
+                const u64 ua = static_cast<u64>(iabs(a));
+                if (((ua | static_cast<u64>(b)) & 1ULL) == 0)
+                    continue;
+                if (std::gcd(ua, static_cast<u64>(b)) != 1)
+                    continue;
+                ctx.hotmark[idx] = 1;
+                ctx.hotid[idx] = static_cast<u32>(ctx.hot.size());
+                ctx.hot.push_back(static_cast<u32>(idx));
+            }
+        }
+
+        m_stat_hot.fetch_add(ctx.hot.size(), std::memory_order_relaxed);
+
+        if (!ctx.hot.empty()) {
+            // --- проход 2: точные делящие простые для горячих позиций ---
+            ctx.buckets.assign(ctx.hot.size(), {});
+            for (u32 i = 0; i < m_fb.rat.size(); ++i) {
+                const u32 p = m_fb.rat[i].p;
+                const u32 r = m_rat_m_mod[i];
+                const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
+                const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
+                sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi, [&](i64 u, i64 v) {
+                    const size_t idx = pos(u, v);
+                    if (!ctx.hotmark[idx])
+                        return;
+                    auto &bk = ctx.buckets[ctx.hotid[idx]];
+                    if (bk.size() < 96)
+                        bk.push_back(i);
+                });
+            }
+            for (u32 i = 0; i < m_fb.alg.size(); ++i) {
+                const u32 p = m_fb.alg[i].p;
+                const u32 r = m_fb.alg[i].r;
+                const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
+                const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
+                sq_each_congruence(p, c1, c2, u_lo, u_hi, v_lo, v_hi, [&](i64 u, i64 v) {
+                    const size_t idx = pos(u, v);
+                    if (!ctx.hotmark[idx])
+                        return;
+                    auto &bk = ctx.buckets[ctx.hotid[idx]];
+                    if (bk.size() < 160)
+                        bk.push_back(0x80000000u | i);
+                });
+            }
+
+            ctx.local.clear();
+            std::vector<u32> rat_hits, alg_hits;
+            for (size_t h = 0; h < ctx.hot.size(); ++h) {
+                const size_t idx = ctx.hot[h];
+                const i64 rv = static_cast<i64>(idx) / Du;
+                const i64 cu = static_cast<i64>(idx) % Du;
+                const i64 u = u_lo + cu;
+                const i64 v = v_lo + rv;
+                const i64 a = u * B.a1 + v * B.a2;
+                const i64 b = u * B.b1 + v * B.b2;
+                rat_hits.clear();
+                alg_hits.clear();
+                for (u32 e : ctx.buckets[h]) {
+                    if (e & 0x80000000u)
+                        alg_hits.push_back(e & 0x7FFFFFFFu);
+                    else
+                        rat_hits.push_back(e);
+                }
+                prepare_weights(static_cast<u32>(b), ctx.weights);
+                Relation rel;
+                if (make_relation_sq(a, static_cast<u32>(b), q, s, ctx.weights,
+                                    rat_hits, alg_hits, rel))
+                    ctx.local.push_back(std::move(rel));
+            }
+
+            for (u32 idx : ctx.hot)
+                ctx.hotmark[idx] = 0;
+
+            if (!ctx.local.empty()) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                for (auto &rel : ctx.local) {
+                    const u64 key =
+                        (static_cast<u64>(static_cast<u32>(static_cast<i64>(rel.ab[0].first)))
+                         << 32)
+                        | rel.ab[0].second;
+                    if (!m_seen.insert(key).second)
+                        continue;
+                    m_relations.push_back(std::move(rel));
+                    m_stat_accepted.fetch_add(1, std::memory_order_relaxed);
+                    if (m_relations.size() >= m_target) {
+                        m_done.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (u32 idx : ctx.hot)
+                ctx.hotmark[idx] = 0;
+        }
+    }
+
+    void sq_report(u32 q)
+    {
+        if (!m_status_cb)
+            return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - m_last_status < std::chrono::milliseconds(800))
+            return;
+        m_last_status = now;
+        const double secs = std::chrono::duration<double>(now - m_start).count();
+        const size_t have = m_relations.size();
+        const double rate = (secs > 0.5) ? static_cast<double>(have) / secs : 0.0;
+        m_status_cb("GNFS: special-q: " + std::to_string(have) + " / "
+                    + std::to_string(m_target) + " соотношений, q=" + std::to_string(q)
+                    + ", " + std::to_string(static_cast<u64>(rate)) + " строк/с, горячих "
                     + std::to_string(m_stat_hot.load()) + ", принято "
                     + std::to_string(m_stat_accepted.load()));
     }

@@ -213,67 +213,116 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
     const u32 kRegionAMax = 1u << 21;
     FilterEngine engine;
 
+    // --- специальное решето (включается GNFS_SQ=1) --------------------------
+    // Отдельный источник соотношений: перебираем простые q выше факторных баз,
+    // для каждого просеиваем по решётке идеала (q,s). Такие соотношения содержат
+    // ровно одно большое простое (сам q), поэтому фильтр склеивает их попарно.
+    bool sq_ready = false;
+    if (std::getenv("GNFS_SQ") != nullptr) {
+        u32 qlo = std::max<u32>(params.bound_alg, params.lp_alg);
+        if (qlo >= 0x7FFFFFFFu)
+            qlo = 0x3FFFFFFFu;
+        ++qlo;
+        const size_t sq_target = need_rows + need_rows / 10 + 64;
+        int empty_rounds = 0;
+        for (int i = 0; i < 400 && engine.full_count() < need_rows; ++i) {
+            if (stop_requested())
+                return std::nullopt;
+            const u32 win = std::max<u32>(1u << 16, qlo / 8);
+            const u32 qhi = (qlo > 0x7FFFFFFFu - win) ? 0x7FFFFFFFu : qlo + win;
+            const auto tq = std::chrono::steady_clock::now();
+            GnfsSieve<T> sqs(n, model, params, fb);
+            std::vector<Relation> batch = sqs.run_special_q(sq_target, qlo, qhi, status_cb);
+            stats.raw_relations += batch.size();
+            stats.sieve_seconds += secs(tq, std::chrono::steady_clock::now());
+            if (batch.empty())
+                ++empty_rounds;
+            else
+                empty_rounds = 0;
+            const auto tf = std::chrono::steady_clock::now();
+            engine.add_all(batch);
+            engine.reduce();
+            stats.filter_seconds += secs(tf, std::chrono::steady_clock::now());
+            stats.filtered_relations = engine.full_count();
+            say("GNFS: special-q: q до " + std::to_string(qhi) + ", сырых "
+                + std::to_string(stats.raw_relations) + ", полных "
+                + std::to_string(engine.full_count()) + " / " + std::to_string(need_rows));
+            if (qhi >= 0x7FFFFFFFu) {
+                say("GNFS: special-q: диапазон q исчерпан");
+                break;
+            }
+            qlo = qhi + 1;
+            if (empty_rounds >= 6) {
+                say("GNFS: special-q: перестало давать соотношения");
+                break;
+            }
+        }
+        sq_ready = engine.full_count() >= need_rows;
+    }
+
     for (int round = 0; round < 40; ++round) {
         if (stop_requested())
             return std::nullopt;
-        const auto t0 = std::chrono::steady_clock::now();
-        GnfsParams round_params = params;
-        round_params.sieve_A = region_a;
-        GnfsSieve<T> sieve(n, model, round_params, fb);
-        // Полосу по b держим не шире A: иначе нормы (и время на соотношение)
-        // растут, потому что малые корни дают множители b*r_i.
-        const u32 round_max_b = std::min(max_b, region_a);
-        std::vector<Relation> batch = sieve.run(raw_target, round_max_b, status_cb, region_b);
-        const size_t got = batch.size();
-        stats.raw_relations += got;
-        stats.sieve_seconds += secs(t0, std::chrono::steady_clock::now());
-        if (stop_requested())
-            return std::nullopt;
-        region_b = sieve.last_b() + 1;
-        if (got == 0) {
-            say("GNFS: решето исчерпано (b до " + std::to_string(sieve.last_b()) + ")");
-            break;
-        }
+        if (!sq_ready) {
+            const auto t0 = std::chrono::steady_clock::now();
+            GnfsParams round_params = params;
+            round_params.sieve_A = region_a;
+            GnfsSieve<T> sieve(n, model, round_params, fb);
+            // Полосу по b держим не шире A: иначе нормы (и время на соотношение)
+            // растут, потому что малые корни дают множители b*r_i.
+            const u32 round_max_b = std::min(max_b, region_a);
+            std::vector<Relation> batch = sieve.run(raw_target, round_max_b, status_cb, region_b);
+            const size_t got = batch.size();
+            stats.raw_relations += got;
+            stats.sieve_seconds += secs(t0, std::chrono::steady_clock::now());
+            if (stop_requested())
+                return std::nullopt;
+            region_b = sieve.last_b() + 1;
+            if (got == 0) {
+                say("GNFS: решето исчерпано (b до " + std::to_string(sieve.last_b()) + ")");
+                break;
+            }
 
-        const auto t1 = std::chrono::steady_clock::now();
-        const size_t full_before = engine.full_count();
-        engine.add_all(batch);
-        engine.reduce();
-        stats.filter_seconds += secs(t1, std::chrono::steady_clock::now());
-        stats.filtered_relations = engine.full_count();
+            const auto t1 = std::chrono::steady_clock::now();
+            const size_t full_before = engine.full_count();
+            engine.add_all(batch);
+            engine.reduce();
+            stats.filter_seconds += secs(t1, std::chrono::steady_clock::now());
+            stats.filtered_relations = engine.full_count();
 
-        const size_t gained = engine.full_count() - full_before;
-        say("GNFS: решето: b до " + std::to_string(sieve.last_b()) + ", сырых "
-            + std::to_string(stats.raw_relations) + ", полных "
-            + std::to_string(engine.full_count()) + " / " + std::to_string(need_rows)
-            + " (+" + std::to_string(gained) + " за порцию)");
+            const size_t gained = engine.full_count() - full_before;
+            say("GNFS: решето: b до " + std::to_string(sieve.last_b()) + ", сырых "
+                + std::to_string(stats.raw_relations) + ", полных "
+                + std::to_string(engine.full_count()) + " / " + std::to_string(need_rows)
+                + " (+" + std::to_string(gained) + " за порцию)");
 
-        if (engine.full_count() < need_rows) {
-            // Полоса по b кончилась -> расширяем область (квадрат A x A).
-            if (region_b > round_max_b) {
-                if (region_a >= kRegionAMax) {
+            if (engine.full_count() < need_rows) {
+                // Полоса по b кончилась -> расширяем область (квадрат A x A).
+                if (region_b > round_max_b) {
+                    if (region_a >= kRegionAMax) {
+                        say("GNFS: решето перестало давать соотношения");
+                        break;
+                    }
+                    region_a = std::min<u32>(kRegionAMax, region_a * 2);
+                    say("GNFS: область решета расширена до 2^"
+                        + std::to_string(static_cast<u32>(std::bit_width(region_a)) - 1)
+                        + " (просено b до " + std::to_string(region_b - 1) + ")");
+                    continue;
+                }
+                if (got < raw_target / 2) {
                     say("GNFS: решето перестало давать соотношения");
                     break;
                 }
-                region_a = std::min<u32>(kRegionAMax, region_a * 2);
-                say("GNFS: область решета расширена до 2^"
-                    + std::to_string(static_cast<u32>(std::bit_width(region_a)) - 1)
-                    + " (просено b до " + std::to_string(region_b - 1) + ")");
+                // Прогноз: сколько ещё сырых строк нужно при текущем выходе.
+                const double rate =
+                    static_cast<double>(gained) / std::max<size_t>(1, got);
+                size_t want = static_cast<size_t>(
+                    (static_cast<double>(need_rows - engine.full_count())
+                     / std::max(0.01, rate)));
+                raw_target = std::clamp<size_t>(want, 2000, need_rows * 20);
                 continue;
             }
-            if (got < raw_target / 2) {
-                say("GNFS: решето перестало давать соотношения");
-                break;
-            }
-            // Прогноз: сколько ещё сырых строк нужно при текущем выходе.
-            const double rate =
-                static_cast<double>(gained) / std::max<size_t>(1, got);
-            size_t want = static_cast<size_t>(
-                (static_cast<double>(need_rows - engine.full_count())
-                 / std::max(0.01, rate)));
-            raw_target = std::clamp<size_t>(want, 2000, need_rows * 20);
-            continue;
-        }
+        } // !sq_ready
 
         full = engine.full();
 
