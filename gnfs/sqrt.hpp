@@ -261,6 +261,135 @@ inline std::vector<__int128> conv_fast(const u64 *a, size_t na, const u64 *b, si
     return out;
 }
 
+// --- квазилинейное умножение цифр: NTT + CRT -----------------------------
+// Карацуба — K^1.585; при K в миллионы цифр (320–400 бит) нужен O(K log K).
+// Свёртка цифр (каждая < q < 2^24) считается по модулю трёх NTT-простых и
+// восстанавливается точным CRT в __int128: коэффициент свёртки < K·q² < 2^72,
+// а произведение простых ~2^86, так что восстановление однозначно.
+// Максимум преобразования — 2^24 (ограничен младшим простым); длиннее —
+// откат на Карацубу.
+struct NttMod
+{
+    u64 p = 0;   // простое p = odd·2^v + 1
+    u32 v = 0;   // v = v2(p−1)
+    u64 w = 0;   // первообразный корень порядка 2^v
+};
+
+inline u64 ntt_pow(u64 a, u64 e, u64 p)
+{
+    u64 r = 1 % p;
+    a %= p;
+    while (e) {
+        if (e & 1)
+            r = r * a % p;
+        a = a * a % p;
+        e >>= 1;
+    }
+    return r;
+}
+
+inline NttMod make_ntt_mod(u64 p)
+{
+    u64 m = p - 1;
+    u32 v = 0;
+    while ((m & 1) == 0) {
+        m >>= 1;
+        ++v;
+    }
+    u64 g = 2;
+    while (ntt_pow(g, (p - 1) / 2, p) != p - 1)
+        ++g; // квадратичный невычет => порядок g делится на 2^v
+    NttMod out;
+    out.p = p;
+    out.v = v;
+    out.w = ntt_pow(g, m, p); // порядок ровно 2^v
+    return out;
+}
+
+inline void ntt(std::vector<u64> &a, const NttMod &m, bool invert)
+{
+    const size_t n = a.size();
+    const u64 p = m.p;
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1)
+            j ^= bit;
+        j ^= bit;
+        if (i < j)
+            std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const u32 k = static_cast<u32>(std::countr_zero(len));
+        u64 wl = ntt_pow(m.w, static_cast<u64>(1) << (m.v - k), p);
+        if (invert)
+            wl = ntt_pow(wl, p - 2, p);
+        for (size_t i = 0; i < n; i += len) {
+            u64 wn = 1;
+            const size_t half = len >> 1;
+            for (size_t j = 0; j < half; ++j) {
+                const u64 u = a[i + j];
+                const u64 t = a[i + j + half] * wn % p;
+                a[i + j] = (u + t) % p;
+                a[i + j + half] = (u + p - t) % p;
+                wn = wn * wl % p;
+            }
+        }
+    }
+    if (invert) {
+        const u64 inv_n = ntt_pow(n, p - 2, p);
+        for (auto &x : a)
+            x = x * inv_n % p;
+    }
+}
+
+inline std::vector<u64> ntt_conv(const u64 *a, size_t na, const u64 *b, size_t nb,
+                                 const NttMod &m)
+{
+    const size_t need = na + nb - 1;
+    size_t n = 1;
+    while (n < need)
+        n <<= 1;
+    std::vector<u64> fa(n, 0), fb(n, 0);
+    for (size_t i = 0; i < na; ++i)
+        fa[i] = a[i] % m.p;
+    for (size_t i = 0; i < nb; ++i)
+        fb[i] = b[i] % m.p;
+    ntt(fa, m, false);
+    ntt(fb, m, false);
+    for (size_t i = 0; i < n; ++i)
+        fa[i] = fa[i] * fb[i] % m.p;
+    ntt(fa, m, true);
+    fa.resize(need);
+    return fa;
+}
+
+inline std::vector<__int128> conv_ntt(const u64 *a, size_t na, const u64 *b, size_t nb)
+{
+    static const NttMod m1 = make_ntt_mod(469762049);
+    static const NttMod m2 = make_ntt_mod(167772161);
+    static const NttMod m3 = make_ntt_mod(1224736769);
+    const size_t need = na + nb - 1;
+    const auto r1 = ntt_conv(a, na, b, nb, m1);
+    const auto r2 = ntt_conv(a, na, b, nb, m2);
+    const auto r3 = ntt_conv(a, na, b, nb, m3);
+    // CRT (Гарнер) в точное __int128; произведение простых ~2^86 > максимума
+    // коэффициента свёртки.
+    const u64 inv_p1_mod_p2 = ntt_pow(m1.p % m2.p, m2.p - 2, m2.p);
+    const u64 p1p2_mod_p3 = (m1.p % m3.p) * (m2.p % m3.p) % m3.p;
+    const u64 inv_p1p2_mod_p3 = ntt_pow(p1p2_mod_p3, m3.p - 2, m3.p);
+    const __int128 p1 = m1.p;
+    const __int128 p1p2 = (__int128)m1.p * m2.p;
+    std::vector<__int128> out(need);
+    for (size_t i = 0; i < need; ++i) {
+        const u64 t2 = ((r2[i] + m2.p - r1[i] % m2.p) % m2.p) * inv_p1_mod_p2 % m2.p;
+        const __int128 c12 = p1 * t2 + r1[i];
+        const u64 c12_mod_p3 = static_cast<u64>(c12 % m3.p);
+        const u64 t3 = ((r3[i] + m3.p - c12_mod_p3) % m3.p) * inv_p1p2_mod_p3 % m3.p;
+        out[i] = c12 + p1p2 * t3;
+    }
+    return out;
+}
+
 inline RadixQ rq_mul(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
 {
     // Свёртка цифр: ниже порога — школьно, выше — Карацуба (см. conv_fast).
@@ -296,7 +425,22 @@ inline RadixQ rq_mul(const RadixQ &a, const RadixQ &b, u32 q, size_t K)
         av[i] = a[i];
     for (size_t i = 0; i < b_len; ++i)
         bv[i] = b[i];
-    const std::vector<__int128> conv = conv_fast(av.data(), a_len, bv.data(), b_len);
+    const size_t need = a_len + b_len - 1;
+    size_t ntt_len = 1;
+    while (ntt_len < need)
+        ntt_len <<= 1;
+    // NTT выгоднее Карацубы примерно с K ~ 60k (выше — за счёт O(K log K));
+    // ниже порога Карацуба дешевле по константе. Порог можно понизить через
+    // GNFS_NTT_MIN (для проверки/замеров).
+    static const size_t k_ntt_min = [] {
+        if (const char *s = std::getenv("GNFS_NTT_MIN"))
+            return static_cast<size_t>(std::strtoull(s, nullptr, 10));
+        return size_t{110000};
+    }();
+    const bool use_ntt = need > k_ntt_min && ntt_len <= (size_t{1} << 24);
+    const std::vector<__int128> conv =
+        use_ntt ? conv_ntt(av.data(), a_len, bv.data(), b_len)
+                : conv_fast(av.data(), a_len, bv.data(), b_len);
     __int128 carry = 0;
     const __int128 qq = q;
     for (size_t i = 0; i < K; ++i) {
