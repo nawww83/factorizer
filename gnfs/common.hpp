@@ -470,19 +470,22 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_alg = 1u << 19;
         p.sieve_A = 1u << 12;
     } else if (bits <= 150) {
-        p.d = 4;
-        p.bound_rat = 1u << 16;
-        p.bound_alg = 1u << 17;
-        p.lp_rat = 1u << 27;
-        p.lp_alg = 1u << 27;
-        p.sieve_A = 1u << 12;
-    } else if (bits <= 200) {
+        // Замеры (128-битное полупростое): лучший выход полных строк при
+        // 2^17/2^18 и lp 2^26 — 94 с на весь конвейер (решето 42, фильтр 15,
+        // СЛАУ 14, корень 19).
         p.d = 4;
         p.bound_rat = 1u << 17;
         p.bound_alg = 1u << 18;
-        p.lp_rat = 1u << 28;
-        p.lp_alg = 1u << 28;
-        p.sieve_A = 1u << 13;
+        p.lp_rat = 1u << 26;
+        p.lp_alg = 1u << 26;
+        p.sieve_A = 1u << 14;
+    } else if (bits <= 200) {
+        p.d = 4;
+        p.bound_rat = 1u << 18;
+        p.bound_alg = 1u << 19;
+        p.lp_rat = 1u << 27;
+        p.lp_alg = 1u << 27;
+        p.sieve_A = 1u << 14;
     } else if (bits <= 260) {
         p.d = 5;
         p.bound_rat = 1u << 18;

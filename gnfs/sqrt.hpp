@@ -568,17 +568,31 @@ private:
             return std::nullopt;
         }
 
-        // Верхняя оценка размера коэффициентов корня. У произведения
-        // prod (a - b*x) максимальный коэффициент не превосходит
-        // prod (|a| + b), поэтому коэффициенты корня — примерно вдвое меньше.
+        // Оценка размера коэффициентов корня. Для любого вложения
+        //   |sigma_i(u)| <= prod (|a| + b|sigma_i|) <= prod (|a| + b R),
+        // где R — граница Коши для корней f. Коэффициенты gamma (в степенном
+        // базисе) не превосходят max_i |sigma_i(gamma)| = sqrt(|sigma_i(u)|),
+        // поэтому B/2 с небольшим запасом достаточно. Это устраняет
+        // «недобор точности» на полиномах с сильно разными по модулю корнями
+        // (у base-m полинома один корень ~ m, остальные маленькие).
+        long double root_bound = 1.0L;
+        {
+            const long double lead = to_long_double_u(m_coeffs[d]);
+            if (lead > 0.0L) {
+                for (size_t i = 0; i < d; ++i) {
+                    const long double cl = std::fabs(to_long_double_u(m_coeffs[i]) / lead);
+                    if (cl + 1.0L > root_bound)
+                        root_bound = cl + 1.0L;
+                }
+            }
+        }
         double pair_bits = 0.0;
         for (const auto &ab : pairs) {
             const u64 ua = static_cast<u64>(ab.first < 0 ? -ab.first : ab.first);
-            pair_bits += std::log2(static_cast<double>(std::max<u64>(ua, ab.second) + 1));
+            const long double v = static_cast<long double>(ua) + static_cast<long double>(ab.second) * root_bound;
+            pair_bits += std::log2(static_cast<double>(v) + 1.0);
         }
-        u64 need_bits =
-            std::max<u64>(static_cast<u64>(0.55 * pair_bits) + 1024,
-                          static_cast<u64>(norm_bits * 1.5 / (2.0 * static_cast<double>(d))) + 512);
+        u64 need_bits = static_cast<u64>(0.52 * pair_bits) + 1024;
         const size_t q_bits = static_cast<size_t>(std::bit_width(q - 1));
         auto digits_for_bits = [&](u64 bits) -> size_t {
             return static_cast<size_t>((bits + q_bits - 1) / q_bits) + 4;
