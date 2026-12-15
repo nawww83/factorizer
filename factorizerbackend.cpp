@@ -188,12 +188,11 @@ FactorizerBackend::~FactorizerBackend() {
 void FactorizerBackend::joinWorkerThread() {
     if (!m_workerThread.joinable())
         return;
-    // Если работа ещё идёт, просим её остановиться и ждём выхода из потока:
-    // иначе он может вызвать QMetaObject::invokeMethod на удалённом this.
-    if (m_isRunning) {
-        m_userStopped.store(true);
-        ::u128::Globals::SetStop(true);
-    }
+    // Просим поток остановиться и ждём выхода: иначе он может вызвать
+    // QMetaObject::invokeMethod на уже удалённом this. Флаги ставим всегда,
+    // даже если isRunning() уже успел сброситься из очереди событий.
+    m_userStopped.store(true);
+    ::u128::Globals::SetStop(true);
     m_workerThread.join();
 }
 

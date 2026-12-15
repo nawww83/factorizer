@@ -646,6 +646,8 @@ struct GnfsParams
     // Сколько «сырых» соотношений собирать до фильтрации, кратность к числу
     // столбцов. Больше — надёжнее и дороже.
     double raw_factor = 6.0;
+    // Предел числа ячеек (u,v) на поток в special-q (см. SqCfg::maxbox).
+    u32 maxbox = 1u << 21;
 };
 
 inline GnfsParams choose_params(u32 bits)
@@ -707,8 +709,8 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_rat = 1u << 24;
         p.lp_alg = 1u << 24;
         p.sieve_A = 1u << 16;
-    } else if (bits <= 330) {
-        // 220..330 бит: special-q с областью 2^21 — основной источник строк
+    } else if (bits <= 240) {
+        // 220..240 бит: special-q с областью 2^21 — основной источник строк
         // (включается автоматически выше 210 бит, см. gnfs/driver.hpp).
         // Замер на 250 битах показал, что ALP=RLP=1 (4 больших простых в
         // соотношении) фильтр не склеивает (0.6% полных), поэтому остаток
@@ -719,6 +721,18 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_rat = 1u << 26;
         p.lp_alg = 1u << 26;
         p.sieve_A = 1u << 14;
+    } else if (bits <= 330) {
+        // 240..320 бит (и до 330): увеличенные РФБ/АФБ, lp 2^28 и область
+        // special-q 2^22 — этап 7 (см. README). Большие базы при d = 5 дают
+        // заметно больше гладких норм на одно q; область 2^22 балансируется
+        // по приведённому базису решётки.
+        p.d = 5;
+        p.bound_rat = 1u << 20;
+        p.bound_alg = 1u << 21;
+        p.lp_rat = 1u << 28;
+        p.lp_alg = 1u << 28;
+        p.sieve_A = 1u << 14;
+        p.maxbox = 1u << 22;
     } else if (bits <= 380) {
         p.d = 5;
         p.bound_rat = 1u << 20;

@@ -22,7 +22,8 @@ class FactorizerBackend : public QObject
     // Доля выполненной работы 0..1 для индикатора прогресса. Монотонно
     // неубывающая внутри одного запуска (см. setProgress).
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
-    // Способ факторизации (решето): 0 — авто, 1 — принудительно SIQS.
+    // Способ факторизации (решето): 0 — авто, 1 — принудительно SIQS,
+    // 2 — принудительно GNFS (исследовательский/ручной режим).
     Q_PROPERTY(int method READ method WRITE setMethod NOTIFY methodChanged)
 
 public:
@@ -74,7 +75,7 @@ private:
 
     bool m_isRunning = false;
     bool m_darkMode = true;
-    int m_method = 0; // 0 — авто, 1 — принудительно SIQS
+    int m_method = 0; // 0 — авто, 1 — принудительно SIQS, 2 — GNFS
     std::atomic<bool> m_userStopped{false};
     std::thread m_workerThread;
     QString m_statusText = "Готов к работе";

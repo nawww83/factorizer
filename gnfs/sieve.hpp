@@ -327,6 +327,13 @@ struct SqFloor
         dq = qs;
         dr = s - qs * static_cast<i64>(dd);
     }
+    // Задать уже разложенный наклон (считается один раз на q, не на тайл).
+    void set_slope(i64 dq_, i64 dr_, u32 d_)
+    {
+        dq = dq_;
+        dr = dr_;
+        d = d_;
+    }
     void value(i64 c)
     {
         q = fdiv(c, static_cast<i64>(d));
@@ -360,6 +367,12 @@ struct SqCong
     i64 gt = 0;   // шаг по v между активными строками
     i64 gu0 = 0;  // начальное u-смещение (0 <= gu0 < gs) для первой активной строки
     i64 gdu = 0;  // приращение смещения при переходе к следующей активной строке
+    // Случай B (p >= Du): наклоны границ j по столбцу i для ограничений по u и
+    // по v. Считаются один раз на q в sq_make_cong; в sq_enum_cong только
+    // целочисленные шаги (SqFloor::next), без делений и double.
+    i64 u_s = 0, u_dq = 0, u_dr = 0;
+    i64 v_s = 0, v_dq = 0, v_dr = 0;
+    u32 u_d = 1, v_d = 1;
 };
 
 // Построение конгруэнции c1*u + c2*v = 0 (mod p) для области Du x Dv.
@@ -494,6 +507,25 @@ inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
         c.ok = false;
         return c;
     }
+    // Наклоны границ j для 4 последовательностей (по u и по v): в
+    // sq_enum_cong они только сдвигаются сложениями на каждый столбец i.
+    {
+        const i64 vx = c.x2, vy = c.y2;
+        const i64 u_s = (vx > 0) ? c.x1 : -c.x1;
+        const i64 v_s = (vy > 0) ? c.y1 : -c.y1;
+        const u32 ud = static_cast<u32>(vx > 0 ? vx : -vx);
+        const u32 vd = static_cast<u32>(vy > 0 ? vy : -vy);
+        const i64 udq = SqFloor::fdiv(u_s, static_cast<i64>(ud));
+        const i64 vdq = SqFloor::fdiv(v_s, static_cast<i64>(vd));
+        c.u_s = u_s;
+        c.u_d = std::max<u32>(1, ud);
+        c.u_dq = udq;
+        c.u_dr = u_s - udq * static_cast<i64>(ud);
+        c.v_s = v_s;
+        c.v_d = std::max<u32>(1, vd);
+        c.v_dq = vdq;
+        c.v_dr = v_s - vdq * static_cast<i64>(vd);
+    }
     return c;
 }
 
@@ -580,6 +612,10 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
         return;
     }
     // Случай B: в строке ровно одна точка, перебираем по столбцам базиса.
+    // Границы j берём сразу по обоим ограничениям — по u и по v: иначе на
+    // узкой полосе v (L1-тайл) перебор шёл бы по всем j из ширины u и почти
+    // всё отбрасывал. Обе пары границ — последовательности floor((C-i*S)/D),
+    // наклоны S/D уже разложены в sq_make_cong, внутри цикла только сложения.
     const i64 cx = c.x1, cy = c.y1, vx = c.x2, vy = c.y2;
     const i64 det = cx * vy - vx * cy; // = ±p
     const i64 D = (det < 0 ? -det : det);
@@ -598,30 +634,120 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
     const i64 i_lo = (det > 0) ? nlo : -fhi;
     const i64 i_hi = (det > 0) ? fhi : -nlo;
 
-    // Границы j по u: при шаге > 0 нижняя — ceil, верхняя — floor; при шаге < 0
-    // наоборот (тогда ceil/floor меняются местами, но остаются линейными).
-    SqFloor lox, hix;
-    const u32 dx = static_cast<u32>(vx < 0 ? -vx : vx);
-    const i64 sx = (vx > 0) ? cx : -cx;
-    const i64 cl = (vx > 0) ? u_lo : -u_hi;
-    const i64 ch = (vx > 0) ? u_hi : -u_lo;
-    lox.slope(sx, dx);
-    hix.slope(sx, dx);
-    lox.value(cl + static_cast<i64>(dx) - 1 - i_lo * sx);
-    hix.value(ch - i_lo * sx);
+    const i64 u_lo_j = (vx > 0) ? u_lo : -u_hi;
+    const i64 u_hi_j = (vx > 0) ? u_hi : -u_lo;
+    const i64 v_lo_j = (vy > 0) ? v_lo : -v_hi;
+    const i64 v_hi_j = (vy > 0) ? v_hi : -v_lo;
+    SqFloor ulo_f, uhi_f, vlo_f, vhi_f;
+    ulo_f.set_slope(c.u_dq, c.u_dr, c.u_d);
+    uhi_f.set_slope(c.u_dq, c.u_dr, c.u_d);
+    vlo_f.set_slope(c.v_dq, c.v_dr, c.v_d);
+    vhi_f.set_slope(c.v_dq, c.v_dr, c.v_d);
+    ulo_f.value(u_lo_j + static_cast<i64>(c.u_d) - 1 - i_lo * c.u_s);
+    uhi_f.value(u_hi_j - i_lo * c.u_s);
+    vlo_f.value(v_lo_j + static_cast<i64>(c.v_d) - 1 - i_lo * c.v_s);
+    vhi_f.value(v_hi_j - i_lo * c.v_s);
     for (i64 i = i_lo; i <= i_hi; ++i) {
-        const i64 j_lo = lox.q, j_hi = hix.q;
+        const i64 j_lo = std::max(ulo_f.q, vlo_f.q);
+        const i64 j_hi = std::min(uhi_f.q, vhi_f.q);
         if (j_lo <= j_hi) {
             i64 u = i * cx + j_lo * vx, v = i * cy + j_lo * vy;
             for (i64 j = j_lo; j <= j_hi; ++j) {
-                if (v >= v_lo && v <= v_hi)
-                    mark(u, v);
+                mark(u, v);
                 u += vx;
                 v += vy;
             }
         }
-        lox.next();
-        hix.next();
+        ulo_f.next();
+        uhi_f.next();
+        vlo_f.next();
+        vhi_f.next();
+    }
+}
+
+// Построчное перечисление конгруэнции для малых простых (p < 2^15).
+// Если gcd(c1, p) == 1, все решения — u = k*v (mod p); смещение off =
+// (k*v - u_lo) mod p переносится между L1-тайлами, поэтому на тайл не
+// приходится ни одного деления и ни одной инициализации SqFloor: только
+// сложения и сравнения. Для p >= Du в строке не больше одной точки.
+inline i64 sq_row_offset(const SqCong &c, i64 u_lo, i64 v_lo)
+{
+    if (!c.ok || c.gdir)
+        return 0;
+    const i64 p = static_cast<i64>(c.p);
+    auto modp = [p](i64 x) {
+        i64 r = x % p;
+        if (r < 0)
+            r += p;
+        return r;
+    };
+    const i64 vm = modp(v_lo);
+    const i64 um = modp(u_lo);
+    i64 off = (c.k * vm) % p;
+    off = modp(off - um);
+    return off;
+}
+
+template <typename F>
+inline void sq_enum_rows(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi,
+                         i64 &off, F &&mark)
+{
+    if (!c.ok || c.gdir)
+        return;
+    const i64 p = static_cast<i64>(c.p);
+    const i64 k = c.k;
+    const i64 du = u_hi - u_lo + 1;
+    if (p >= du) {
+        for (i64 v = v_lo; v <= v_hi; ++v) {
+            if (off < du)
+                mark(u_lo + off, v);
+            off += k;
+            if (off >= p)
+                off -= p;
+        }
+    } else {
+        for (i64 v = v_lo; v <= v_hi; ++v) {
+            for (i64 u = u_lo + off; u <= u_hi; u += p)
+                mark(u, v);
+            off += k;
+            if (off >= p)
+                off -= p;
+        }
+    }
+}
+
+// Быстрое добавление логов малого простого в массив тайла построчным шагом.
+// Для p >= du попадание не чаще одного на строку; чтобы не было
+// непредсказуемой ветки на каждой строке, промах пишет в фиктивную ячейку
+// dummy в конце массива (она не читается). Для p < du в строке несколько
+// точек с шагом p — цикл по строке идёт только по попаданиям.
+template <typename V>
+inline void sq_enum_rows_add(const SqCong &c, i64 &off, i64 u_lo, i64 du, i64 rows,
+                             u16 lp, V &arr, size_t dummy)
+{
+    const i64 p = static_cast<i64>(c.p);
+    const i64 k = c.k;
+    const size_t du_sz = static_cast<size_t>(du);
+    size_t base = 0;
+    if (p >= du) {
+        for (i64 r = 0; r < rows; ++r, base += du_sz) {
+            const size_t idx =
+                (off < du) ? base + static_cast<size_t>(off) : dummy;
+            arr[idx] = static_cast<u16>(arr[idx] + lp);
+            off += k;
+            if (off >= p)
+                off -= p;
+        }
+    } else {
+        const size_t step = static_cast<size_t>(p);
+        for (i64 r = 0; r < rows; ++r, base += du_sz) {
+            const size_t end = base + du_sz;
+            for (size_t idx = base + static_cast<size_t>(off); idx < end; idx += step)
+                arr[idx] = static_cast<u16>(arr[idx] + lp);
+            off += k;
+            if (off >= p)
+                off -= p;
+        }
     }
 }
 
@@ -668,22 +794,23 @@ struct SqCfg
     int alp = 0;
     int rlp = 0;
     i64 amul = 128; // во сколько раз область special-q шире линейного решета
-    // Предел числа ячеек (u,v) на поток. 2^21 (2048 x 1024) — область, на
-    // которой одно special-q даёт сотни соотношений; обход ФБ при этом стоит
-    // ~25 мс на q (целочисленное перечисление, см. sq_enum_cong).
-    i64 maxbox = 1 << 21;
+    // Предел числа ячеек (u,v) на поток. 0 — взять GnfsParams::maxbox
+    // (он задаётся в choose_params); ненулевое — принудительно из
+    // GNFS_SQ_MAXBOX для замеров.
+    i64 maxbox = 0;
 };
 
-// Ячеек (u,v) в одном чанке special-q. Инициализация перечисления (деления)
-// платится на каждый элемент ФБ в каждом чанке, поэтому чанк должен быть
-// большим: при области 2^21 и 2^20 ячеек в чанке их три, и накладные расходы
-// на инициализацию (~30 нс на элемент) перестают быть заметными.
-inline i64 sq_chunk_cells()
+// Ячеек (u,v) в одном L1-тайле special-q: 32768 * 2 байта = 64 КБ на массив
+// логов. Большие простые (p >= 2^15) перечисляются один раз на весь
+// прямоугольник и раскладываются в бакеты этих тайлов; внутренний цикл решета
+// идёт по тайлам, удерживая ratv/algv в L1d. GNFS_SQ_CELLS переопределяет
+// размер тайла для замеров.
+inline i64 sq_tile_cells()
 {
     static const i64 v = []() -> i64 {
         if (const char *s = std::getenv("GNFS_SQ_CELLS"))
             return static_cast<i64>(std::strtoll(s, nullptr, 10));
-        return static_cast<i64>(1) << 20;
+        return static_cast<i64>(1) << 15;
     }();
     return v;
 }
@@ -1315,11 +1442,23 @@ private:
     }
 
     // --- специальное решето (алгебраические special-q) ----------------------
+    // Проверка попадания малого простого в горячую позицию (проход 2): вместо
+    // повторного перечисления малых простых по тайлу тестируем сравнение
+    // c1*u + c2*v = 0 (mod p) только для горячих точек.
+    struct SqHitTest
+    {
+        u32 idx;
+        u32 p;
+        u32 c1;
+        u32 c2;
+        u8 alg;
+    };
+
     struct SqCtx
     {
-        // Логи и отметки — на ОДИН L1-чанк, а не на всю область: чанк
-        // обрабатывается целиком (бакет + малые простые + горячие + проход 2),
-        // пока массивы ещё в кэше.
+        // Логи и отметки — на ОДИН L1-тайл (32768 ячеек), а не на всю область:
+        // тайл обрабатывается целиком (бакет + малые простые + горячие +
+        // проход 2), пока ratv/algv ещё в L1d-кэше.
         std::vector<u16> ratv, algv;
         std::vector<u8> hotmark;
         std::vector<u32> hotid;
@@ -1332,11 +1471,20 @@ private:
         std::vector<SqCong> cong_rat, cong_alg, cong_pp_rat, cong_pp_alg;
         // Классификация факторной базы по порогу L1 (не зависит от q).
         std::vector<u32> small_rat, small_alg, small_pp_rat, small_pp_alg;
+        // Текущее смещение u-точки в первой строке очередного тайла для
+        // построчного перечисления малых простых (sq_enum_rows).
+        std::vector<i64> off_rat, off_alg, off_pp_rat, off_pp_alg;
         bool classified = false;
-        // Плоские бакеты больших простых: односвязные списки по чанкам.
-        std::vector<u32> bk_head, bk_next, bk_pos, bk_idx;
-        // Плоские списки точных делителей горячих позиций.
+        // Бакеты больших простых по L1-тайлам: непрерывный массив на тайл
+        // (упаковано off | val<<32), чтобы обход шёл последовательно по
+        // памяти, а не по связным спискам через всю область.
+        std::vector<std::vector<u64>> bk_tiles;
+        // Плоские списки точных делителей горячих позиций (большие простые).
         std::vector<u32> h_head, h_next, h_val, h_cnt;
+        // Карты строка тайла/смещение строки в тайле (без деления в push_big).
+        std::vector<u32> row_tile, row_off;
+        // Сравнения для малых простых (проход 2 по горячим точкам).
+        std::vector<SqHitTest> small_tests;
     };
 
     // Предел чанка в ячейках (u,v): 32768 * 2 байта = 64 КБ на массив логов.
@@ -1397,17 +1545,51 @@ private:
             static_cast<double>(m_params.sieve_A)
             * static_cast<double>(std::max<i64>(1, sq_cfg().amul)) / skew_sqrt);
         const auto iabs = [](i64 x) { return x < 0 ? -x : x; };
-        const i64 M = std::max<i64>({iabs(B.a1), iabs(B.b1), iabs(B.a2), iabs(B.b2), 1});
-        i64 U = std::max<i64>(1, A_lim / M);
-        i64 V = std::max<i64>(1, B_lim / M);
-        const i64 kMaxBox = sq_cfg().maxbox;
-        while ((2 * U + 1) * (2 * V + 1) > kMaxBox) {
-            if (U >= V)
-                --U;
-            else
-                --V;
-            if (U < 1 && V < 1)
+        // Балансировка (U,V) по длинам векторов приведённого базиса с учётом
+        // перекоса: L = max(|a|/sqrt(skew), |b|*sqrt(skew)). Раньше брался один
+        // максимум M по обеим координатам обоих векторов, и прямоугольник
+        // растягивался по skew, не глядя на ориентацию базиса. Теперь стороны
+        // относятся как U:V = L2:L1, чтобы углы (u,v) имели одинаковую норму.
+        const double la1 = std::fabs(static_cast<double>(B.a1));
+        const double lb1 = std::fabs(static_cast<double>(B.b1));
+        const double la2 = std::fabs(static_cast<double>(B.a2));
+        const double lb2 = std::fabs(static_cast<double>(B.b2));
+        const double L1 = std::max({1e-9, la1 / skew_sqrt, lb1 * skew_sqrt});
+        const double L2 = std::max({1e-9, la2 / skew_sqrt, lb2 * skew_sqrt});
+        const i64 kMaxBox = sq_cfg().maxbox > 0 ? sq_cfg().maxbox
+                                                : static_cast<i64>(m_params.maxbox);
+        auto box_area = [](i64 u, i64 v) {
+            return static_cast<__int128>(2 * u + 1) * static_cast<__int128>(2 * v + 1);
+        };
+        double uf = std::sqrt(static_cast<double>(kMaxBox) * 0.25 * L2 / L1);
+        double vf = std::sqrt(static_cast<double>(kMaxBox) * 0.25 * L1 / L2);
+        // Не выходим за пределы области линейного решета (A_lim, B_lim).
+        const double max_a = uf * la1 + vf * la2;
+        const double max_b = uf * lb1 + vf * lb2;
+        double fit = 1.0;
+        if (max_a > static_cast<double>(A_lim))
+            fit = std::min(fit, static_cast<double>(A_lim) / max_a);
+        if (max_b > static_cast<double>(B_lim))
+            fit = std::min(fit, static_cast<double>(B_lim) / max_b);
+        uf *= fit;
+        vf *= fit;
+        i64 U = std::max<i64>(1, static_cast<i64>(uf));
+        i64 V = std::max<i64>(1, static_cast<i64>(vf));
+        while (box_area(U, V) > static_cast<__int128>(kMaxBox)) {
+            if (U <= 1 && V <= 1)
                 break;
+            // Уменьшаем сторону с большей эффективной протяжённостью.
+            if (static_cast<double>(U) * L1 >= static_cast<double>(V) * L2) {
+                if (U > 1)
+                    --U;
+                else
+                    --V;
+            } else {
+                if (V > 1)
+                    --V;
+                else
+                    --U;
+            }
         }
         U = std::max<i64>(1, U);
         V = std::max<i64>(1, V);
@@ -1415,16 +1597,19 @@ private:
         const i64 u_lo = -U, u_hi = U, v_lo = -V, v_hi = V;
         const i64 Du = u_hi - u_lo + 1;
         const i64 Dv = v_hi - v_lo + 1;
-        // Чанк — полоса строк v, не больше sq_chunk_cells() ячеек. Область
-        // обходится последовательными чанками: проход 1 и проход 2 идут по
-        // одному чанку, пока его логи ещё в кэше.
+        // L1-тайл — полоса строк v, не больше sq_tile_cells() (32768) ячеек.
+        // Большие простые перечисляются один раз на весь прямоугольник и
+        // раскладываются в бакеты этих тайлов; внутренний цикл идёт по тайлам,
+        // пока ratv/algv в L1d.
         const i64 Rc = std::getenv("GNFS_SQ_NOCHUNK")
                            ? Dv
-                           : std::min<i64>(Dv, std::max<i64>(1, sq_chunk_cells() / Du));
+                           : std::min<i64>(Dv, std::max<i64>(1, sq_tile_cells() / Du));
         const i64 nchunks = (Dv + Rc - 1) / Rc;
         const size_t chunk_cells = static_cast<size_t>(Rc * Du);
-        ctx.ratv.assign(chunk_cells, 0);
-        ctx.algv.assign(chunk_cells, 0);
+        // +1 ячейка — фиктивная (dummy) для безусловной записи промахов
+        // построчного шага (см. sq_enum_rows_add).
+        ctx.ratv.assign(chunk_cells + 1, 0);
+        ctx.algv.assign(chunk_cells + 1, 0);
         ctx.hotmark.assign(chunk_cells, 0);
         ctx.hotid.assign(chunk_cells, 0);
         ctx.hot.clear();
@@ -1466,34 +1651,39 @@ private:
         // Теги бакета: 0 — rat, 1 — alg, 2 — pp_rat, 3 — pp_alg.
         constexpr u32 kTagShift = 30;
         constexpr u32 kIdxMask = (1u << kTagShift) - 1u;
-        if (ctx.bk_head.size() != static_cast<size_t>(nchunks))
-            ctx.bk_head.assign(static_cast<size_t>(nchunks), kNone32);
-        else
-            std::fill(ctx.bk_head.begin(), ctx.bk_head.end(), kNone32);
-        ctx.bk_next.clear();
-        ctx.bk_pos.clear();
-        ctx.bk_idx.clear();
-        auto push_big = [&](i64 u, i64 v, u32 val) {
-            const i64 rv = v - v_lo;
+        if (ctx.bk_tiles.size() != static_cast<size_t>(nchunks))
+            ctx.bk_tiles.resize(static_cast<size_t>(nchunks));
+        for (auto &tv : ctx.bk_tiles)
+            tv.clear();
+        ctx.row_tile.resize(static_cast<size_t>(Dv));
+        ctx.row_off.resize(static_cast<size_t>(Dv));
+        for (i64 rv = 0; rv < Dv; ++rv) {
             const i64 ch = rv / Rc;
-            const u32 off = static_cast<u32>((rv - ch * Rc) * Du + (u - u_lo));
-            const u32 slot = static_cast<u32>(ctx.bk_idx.size());
-            ctx.bk_idx.push_back(val);
-            ctx.bk_pos.push_back(off);
-            ctx.bk_next.push_back(ctx.bk_head[static_cast<size_t>(ch)]);
-            ctx.bk_head[static_cast<size_t>(ch)] = slot;
+            ctx.row_tile[static_cast<size_t>(rv)] = static_cast<u32>(ch);
+            ctx.row_off[static_cast<size_t>(rv)] =
+                static_cast<u32>((rv - ch * Rc) * Du);
+        }
+        auto push_big = [&](i64 u, i64 v, u32 val) {
+            const size_t rv = static_cast<size_t>(v - v_lo);
+            const u32 ch = ctx.row_tile[rv];
+            const u32 off = ctx.row_off[rv] + static_cast<u32>(u - u_lo);
+            ctx.bk_tiles[ch].push_back((static_cast<u64>(val) << 32) | off);
         };
 
-        // Большие простые перечисляем один раз на q и складываем в бакеты;
-        // малые просеиваются позже по чанкам.
+        // Большие простые (p >= 2^15) перечисляем один раз на весь
+        // прямоугольник [-U,U] x [-V,V] и складываем в бакеты L1-тайлов;
+        // малые просеиваются позже по тайлам.
+        ctx.small_tests.clear();
         for (u32 i = 0; i < m_fb.rat.size(); ++i) {
             const u32 p = m_fb.rat[i].p;
             const u32 r = m_rat_m_mod[i];
             const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
             const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
             ctx.cong_rat[i] = sq_make_cong(p, c1, c2, Du, Dv);
-            if (p < kL1Size)
+            if (p < kL1Size) {
+                ctx.small_tests.push_back({i, p, c1, c2, 0});
                 continue;
+            }
             sq_enum_cong(ctx.cong_rat[i], u_lo, u_hi, v_lo, v_hi,
                           [&](i64 u, i64 v) { push_big(u, v, (0u << kTagShift) | i); });
         }
@@ -1509,8 +1699,10 @@ private:
                                ? sq_mod(B.b2, p)
                                : sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
             ctx.cong_alg[i] = sq_make_cong(p, c1, c2, Du, Dv);
-            if (p < kL1Size)
+            if (p < kL1Size) {
+                ctx.small_tests.push_back({i, p, c1, c2, 1});
                 continue;
+            }
             sq_enum_cong(ctx.cong_alg[i], u_lo, u_hi, v_lo, v_hi,
                           [&](i64 u, i64 v) { push_big(u, v, (1u << kTagShift) | i); });
         }
@@ -1537,6 +1729,22 @@ private:
                           [&](i64 u, i64 v) { push_big(u, v, (3u << kTagShift) | static_cast<u32>(k)); });
         }
 
+        // Начальные смещения построчного перечисления малых простых.
+        ctx.off_rat.resize(ctx.small_rat.size());
+        ctx.off_alg.resize(ctx.small_alg.size());
+        ctx.off_pp_rat.resize(ctx.small_pp_rat.size());
+        ctx.off_pp_alg.resize(ctx.small_pp_alg.size());
+        for (size_t s = 0; s < ctx.small_rat.size(); ++s)
+            ctx.off_rat[s] = sq_row_offset(ctx.cong_rat[ctx.small_rat[s]], u_lo, v_lo);
+        for (size_t s = 0; s < ctx.small_alg.size(); ++s)
+            ctx.off_alg[s] = sq_row_offset(ctx.cong_alg[ctx.small_alg[s]], u_lo, v_lo);
+        for (size_t s = 0; s < ctx.small_pp_rat.size(); ++s)
+            ctx.off_pp_rat[s] =
+                sq_row_offset(ctx.cong_pp_rat[ctx.small_pp_rat[s]], u_lo, v_lo);
+        for (size_t s = 0; s < ctx.small_pp_alg.size(); ++s)
+            ctx.off_pp_alg[s] =
+                sq_row_offset(ctx.cong_pp_alg[ctx.small_pp_alg[s]], u_lo, v_lo);
+
         // Порог горячих позиций: остаток после q может содержать ещё до alp
         // больших простых на алгебраической стороне и до rlp на рациональной.
         const double lpq = std::log2(static_cast<double>(q));
@@ -1559,10 +1767,9 @@ private:
             ctx.hot.clear();
 
             // --- бакет больших простых ---
-            for (u32 sl = ctx.bk_head[static_cast<size_t>(ch)]; sl != kNone32;
-                 sl = ctx.bk_next[sl]) {
-                const u32 off = ctx.bk_pos[sl];
-                const u32 val = ctx.bk_idx[sl];
+            for (u64 e : ctx.bk_tiles[static_cast<size_t>(ch)]) {
+                const u32 off = static_cast<u32>(e);
+                const u32 val = static_cast<u32>(e >> 32);
                 switch (val >> kTagShift) {
                 case 0:
                     ctx.ratv[off] = static_cast<u16>(ctx.ratv[off] + m_fb.rat[val & kIdxMask].logp);
@@ -1579,41 +1786,81 @@ private:
                 }
             }
 
-            // --- малые простые внутри чанка ---
-            for (u32 i : ctx.small_rat) {
+            // --- малые простые внутри L1-тайла ---
+            // Обычные сравнения идут построчно с переносом смещения между
+            // тайлами (sq_enum_rows): тайл не платит за инициализацию.
+            // Редкие composite/gdir (pp_*) по-прежнему через sq_enum_cong.
+            const size_t dummy_cell = chunk_cells;
+            for (size_t s = 0; s < ctx.small_rat.size(); ++s) {
+                const u32 i = ctx.small_rat[s];
+                const SqCong &c = ctx.cong_rat[i];
                 const u16 lp = m_fb.rat[i].logp;
-                sq_enum_cong(ctx.cong_rat[i], u_lo, u_hi, v0, v0 + rows - 1,
-                              [&](i64 u, i64 v) {
-                                  const size_t p = lpos(u, v - v0);
-                                  ctx.ratv[p] = static_cast<u16>(ctx.ratv[p] + lp);
-                              });
+                if (!c.gdir && c.ok) {
+                    sq_enum_rows_add(c, ctx.off_rat[s], u_lo, Du, rows, lp, ctx.ratv,
+                                     dummy_cell);
+                    continue;
+                }
+                if (c.gdir) {
+                    auto put_hit = [&](i64 u, i64 v) {
+                        const size_t p = lpos(u, v - v0);
+                        ctx.ratv[p] = static_cast<u16>(ctx.ratv[p] + lp);
+                    };
+                    sq_enum_cong(c, u_lo, u_hi, v0, v0 + rows - 1, put_hit);
+                }
             }
-            for (u32 i : ctx.small_alg) {
+            for (size_t s = 0; s < ctx.small_alg.size(); ++s) {
+                const u32 i = ctx.small_alg[s];
+                const SqCong &c = ctx.cong_alg[i];
                 const u16 lp = m_fb.alg[i].logp;
-                sq_enum_cong(ctx.cong_alg[i], u_lo, u_hi, v0, v0 + rows - 1,
-                              [&](i64 u, i64 v) {
-                                  const size_t p = lpos(u, v - v0);
-                                  ctx.algv[p] = static_cast<u16>(ctx.algv[p] + lp);
-                              });
+                if (!c.gdir && c.ok) {
+                    sq_enum_rows_add(c, ctx.off_alg[s], u_lo, Du, rows, lp, ctx.algv,
+                                     dummy_cell);
+                    continue;
+                }
+                if (c.gdir) {
+                    auto put_hit = [&](i64 u, i64 v) {
+                        const size_t p = lpos(u, v - v0);
+                        ctx.algv[p] = static_cast<u16>(ctx.algv[p] + lp);
+                    };
+                    sq_enum_cong(c, u_lo, u_hi, v0, v0 + rows - 1, put_hit);
+                }
             }
-            for (u32 k : ctx.small_pp_rat) {
+            for (size_t s = 0; s < ctx.small_pp_rat.size(); ++s) {
+                const u32 k = ctx.small_pp_rat[s];
+                const SqCong &c = ctx.cong_pp_rat[k];
                 const u16 lp = m_fb.pp_rat[k].logp;
-                sq_enum_cong(ctx.cong_pp_rat[k], u_lo, u_hi, v0, v0 + rows - 1,
-                              [&](i64 u, i64 v) {
-                                  const size_t p = lpos(u, v - v0);
-                                  ctx.ratv[p] = static_cast<u16>(ctx.ratv[p] + lp);
-                              });
+                if (!c.gdir && c.ok) {
+                    sq_enum_rows_add(c, ctx.off_pp_rat[s], u_lo, Du, rows, lp, ctx.ratv,
+                                     dummy_cell);
+                    continue;
+                }
+                if (c.gdir) {
+                    auto put_hit = [&](i64 u, i64 v) {
+                        const size_t p = lpos(u, v - v0);
+                        ctx.ratv[p] = static_cast<u16>(ctx.ratv[p] + lp);
+                    };
+                    sq_enum_cong(c, u_lo, u_hi, v0, v0 + rows - 1, put_hit);
+                }
             }
-            for (u32 k : ctx.small_pp_alg) {
+            for (size_t s = 0; s < ctx.small_pp_alg.size(); ++s) {
+                const u32 k = ctx.small_pp_alg[s];
+                const SqCong &c = ctx.cong_pp_alg[k];
                 const u16 lp = m_fb.pp_alg[k].logp;
-                sq_enum_cong(ctx.cong_pp_alg[k], u_lo, u_hi, v0, v0 + rows - 1,
-                              [&](i64 u, i64 v) {
-                                  const size_t p = lpos(u, v - v0);
-                                  ctx.algv[p] = static_cast<u16>(ctx.algv[p] + lp);
-                              });
+                if (!c.gdir && c.ok) {
+                    sq_enum_rows_add(c, ctx.off_pp_alg[s], u_lo, Du, rows, lp, ctx.algv,
+                                     dummy_cell);
+                    continue;
+                }
+                if (c.gdir) {
+                    auto put_hit = [&](i64 u, i64 v) {
+                        const size_t p = lpos(u, v - v0);
+                        ctx.algv[p] = static_cast<u16>(ctx.algv[p] + lp);
+                    };
+                    sq_enum_cong(c, u_lo, u_hi, v0, v0 + rows - 1, put_hit);
+                }
             }
 
-            // --- горячие позиции чанка ---
+            // --- горячие позиции тайла ---
             for (i64 rvl = 0; rvl < rows; ++rvl) {
                 const i64 v = v0 + rvl;
                 long double minr = 1e300L, mina = 1e300L;
@@ -1660,7 +1907,11 @@ private:
 
             m_stat_hot.fetch_add(ctx.hot.size(), std::memory_order_relaxed);
             if (!ctx.hot.empty()) {
-                // --- проход 2: точные делящие простые, пока чанк в кэше ---
+                // --- проход 2: точные делящие простые для горячих позиций ---
+                // Большие простые — из бакета (связные списки по горячим).
+                // Малые — не перечисляем заново по тайлу (это удваивало работу
+                // решета), а проверяем c1*u + c2*v = 0 (mod p) в горячей точке:
+                // горячих десятки-сотни на q, малых простых тысячи.
                 const size_t nh = ctx.hot.size();
                 if (ctx.h_head.size() != nh)
                     ctx.h_head.assign(nh, kNone32);
@@ -1684,26 +1935,14 @@ private:
                     ctx.h_head[h] = slot;
                     ++ctx.h_cnt[h];
                 };
-                // Большие простые — из бакета, без повторного перечисления.
-                for (u32 sl = ctx.bk_head[static_cast<size_t>(ch)]; sl != kNone32;
-                     sl = ctx.bk_next[sl]) {
-                    const u32 val = ctx.bk_idx[sl];
+                for (u64 e : ctx.bk_tiles[static_cast<size_t>(ch)]) {
+                    const u32 off = static_cast<u32>(e);
+                    const u32 val = static_cast<u32>(e >> 32);
                     const u32 tag = val >> kTagShift;
                     if (tag > 1)
                         continue;
-                    push_hot(ctx.bk_pos[sl], val, tag == 1);
+                    push_hot(off, val, tag == 1);
                 }
-                // Малые — заново по этому чанку (он ещё в кэше).
-                for (u32 i : ctx.small_rat)
-                    sq_enum_cong(ctx.cong_rat[i], u_lo, u_hi, v0, v0 + rows - 1,
-                                  [&](i64 u, i64 v) {
-                                      push_hot(lpos(u, v - v0), i, false);
-                                  });
-                for (u32 i : ctx.small_alg)
-                    sq_enum_cong(ctx.cong_alg[i], u_lo, u_hi, v0, v0 + rows - 1,
-                                  [&](i64 u, i64 v) {
-                                      push_hot(lpos(u, v - v0), (1u << kTagShift) | i, true);
-                                  });
 
                 for (size_t h = 0; h < nh; ++h) {
                     const size_t idx = ctx.hot[h];
@@ -1721,6 +1960,16 @@ private:
                             alg_hits.push_back(val & kIdxMask);
                         else
                             rat_hits.push_back(val & kIdxMask);
+                    }
+                    for (const SqHitTest &t : ctx.small_tests) {
+                        const i64 val = static_cast<i64>(t.c1) * u
+                                        + static_cast<i64>(t.c2) * v;
+                        if (val % static_cast<i64>(t.p) == 0) {
+                            if (t.alg)
+                                alg_hits.push_back(t.idx);
+                            else
+                                rat_hits.push_back(t.idx);
+                        }
                     }
                     prepare_weights(static_cast<u32>(b), ctx.weights);
                     Relation rel;

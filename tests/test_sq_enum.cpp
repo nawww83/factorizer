@@ -291,6 +291,155 @@ int main()
         std::printf("проверено p в области 2^21: %d\n", cases);
     }
 
+    // --- 4. L1-тайлы: объединение узких полос v совпадает с прямоугольником ---
+    // Проверяет обрезку границ j сразу по u и по v (4 последовательности) и
+    // корректность на тайлах высотой как kL1Size / Du.
+    {
+        const i64 U = 1024;
+        const i64 Du = 2 * U + 1;
+        const i64 ulo = -U, uhi = U;
+        const i64 V = 128, vlo = -V, vhi = V;
+        const i64 Rc = 9; // ~18441 ячейка, как L1-тайл при Du ~ 3640
+        int cases = 0;
+        for (int it = 0; it < 80; ++it) {
+            i64 p = 2049 + static_cast<i64>(rng() % ((1u << 20) - 2049));
+            while (!is_prime(p))
+                ++p;
+            const i64 k = static_cast<i64>(rng() % static_cast<u64>(p));
+            const i64 c1 = 1, c2 = (p - k) % p;
+            const SqCong c = sq_make_cong(static_cast<u32>(p), static_cast<u32>(c1),
+                                          static_cast<u32>(c2), Du, vhi - vlo + 1);
+            PtSet ref, got;
+            sq_enum_cong(c, ulo, uhi, vlo, vhi, [&](i64 u, i64 v) { ref.insert({u, v}); });
+            for (i64 v0 = vlo; v0 <= vhi; v0 += Rc) {
+                const i64 v1 = std::min(vhi, v0 + Rc - 1);
+                sq_enum_cong(c, ulo, uhi, v0, v1, [&](i64 u, i64 v) { got.insert({u, v}); });
+            }
+            ++cases;
+            if (ref != got) {
+                std::printf("FAIL: тайлы p=%lld k=%lld: эталон %zu, тайлы %zu\n",
+                            static_cast<long long>(p), static_cast<long long>(k),
+                            ref.size(), got.size());
+                ++fails;
+                if (fails > 5)
+                    break;
+            }
+        }
+        std::printf("проверено L1-тайлов (полоса Rc=%lld): %d\n",
+                    static_cast<long long>(Rc), cases);
+    }
+
+    // --- 5. Построчный шаг (sq_enum_rows) через L1-тайлы --------------------
+    {
+        const i64 U = 64, Du = 2 * U + 1;
+        const i64 ulo = -U, uhi = U;
+        const i64 V = 150, vlo = -V, vhi = V;
+        const i64 Rc = 7;
+        int cases = 0;
+        for (int it = 0; it < 150; ++it) {
+            i64 p = 3 + static_cast<i64>(rng() % ((1u << 18) - 3));
+            while (!is_prime(p))
+                ++p;
+            const i64 k = static_cast<i64>(rng() % static_cast<u64>(p));
+            const i64 c1 = 1, c2 = (p - k) % p;
+            const SqCong c = sq_make_cong(static_cast<u32>(p), static_cast<u32>(c1),
+                                          static_cast<u32>(c2), Du, vhi - vlo + 1);
+            PtSet ref, got;
+            sq_enum_cong(c, ulo, uhi, vlo, vhi, [&](i64 u, i64 v) { ref.insert({u, v}); });
+            i64 off = sq_row_offset(c, ulo, vlo);
+            for (i64 v0 = vlo; v0 <= vhi; v0 += Rc) {
+                const i64 v1 = std::min(vhi, v0 + Rc - 1);
+                sq_enum_rows(c, ulo, uhi, v0, v1, off,
+                             [&](i64 u, i64 v) { got.insert({u, v}); });
+            }
+            ++cases;
+            if (ref != got) {
+                std::printf("FAIL: построчно p=%lld k=%lld: эталон %zu, шаг %zu\n",
+                            static_cast<long long>(p), static_cast<long long>(k),
+                            ref.size(), got.size());
+                ++fails;
+                if (fails > 5)
+                    break;
+            }
+        }
+        std::printf("проверено построчного шага по тайлам: %d\n", cases);
+    }
+
+    // --- 5б. Построчный шаг на составных модулях с обратимым c1 ------------
+    {
+        const i64 U = 64, Du = 2 * U + 1, V = 100, vlo = -V, vhi = V, Rc = 9;
+        int cases = 0;
+        for (int it = 0; it < 100; ++it) {
+            const i64 m = 16 + static_cast<i64>(rng() % ((1u << 18) - 16));
+            i64 c1 = 1 + static_cast<i64>(rng() % static_cast<u64>(m - 1));
+            while (std::gcd(c1, m) != 1)
+                c1 = 1 + (c1 % (m - 1));
+            const i64 c2 = static_cast<i64>(rng() % static_cast<u64>(m));
+            const SqCong c = sq_make_cong(static_cast<u32>(m), static_cast<u32>(c1),
+                                          static_cast<u32>(c2), Du, 2 * V + 1);
+            if (c.gdir)
+                continue;
+            PtSet ref, got;
+            sq_enum_cong(c, -U, U, vlo, vhi, [&](i64 u, i64 v) { ref.insert({u, v}); });
+            i64 off = sq_row_offset(c, -U, vlo);
+            for (i64 v0 = vlo; v0 <= vhi; v0 += Rc) {
+                const i64 v1 = std::min(vhi, v0 + Rc - 1);
+                sq_enum_rows(c, -U, U, v0, v1, off,
+                             [&](i64 u, i64 v) { got.insert({u, v}); });
+            }
+            ++cases;
+            if (ref != got) {
+                std::printf("FAIL: построчно составной m=%lld c1=%lld c2=%lld: "
+                            "эталон %zu, шаг %zu\n",
+                            static_cast<long long>(m), static_cast<long long>(c1),
+                            static_cast<long long>(c2), ref.size(), got.size());
+                ++fails;
+                if (fails > 5)
+                    break;
+            }
+        }
+        std::printf("проверено построчного шага (составные модули): %d\n", cases);
+    }
+
+    // --- 5в. Быстрое добавление логов sq_enum_rows_add (с dummy-ячейкой) ----
+    {
+        const i64 U = 64, Du = 2 * U + 1, V = 40, vlo = -V, vhi = V, Rc = 9;
+        int cases = 0;
+        for (int it = 0; it < 100; ++it) {
+            i64 p = 3 + static_cast<i64>(rng() % ((1u << 14) - 3));
+            while (!is_prime(p))
+                ++p;
+            const i64 k = static_cast<i64>(rng() % static_cast<u64>(p));
+            const i64 c1 = 1, c2 = (p - k) % p;
+            const SqCong c = sq_make_cong(static_cast<u32>(p), static_cast<u32>(c1),
+                                          static_cast<u32>(c2), Du, 2 * V + 1);
+            PtSet ref;
+            sq_enum_cong(c, -U, U, vlo, vhi, [&](i64 u, i64 v) { ref.insert({u, v}); });
+            i64 off = sq_row_offset(c, -U, vlo);
+            PtSet got;
+            for (i64 v0 = vlo; v0 <= vhi; v0 += Rc) {
+                const i64 rows = std::min<i64>(Rc, vhi - v0 + 1);
+                const size_t nloc = static_cast<size_t>(rows * Du);
+                std::vector<u16> tile(nloc + 1, 0);
+                sq_enum_rows_add(c, off, -U, Du, rows, 1, tile, nloc);
+                for (i64 r = 0; r < rows; ++r)
+                    for (i64 cu = 0; cu < Du; ++cu)
+                        if (tile[static_cast<size_t>(r * Du + cu)] != 0)
+                            got.insert({-U + cu, v0 + r});
+            }
+            ++cases;
+            if (ref != got) {
+                std::printf("FAIL: rows_add p=%lld k=%lld: эталон %zu, получено %zu\n",
+                            static_cast<long long>(p), static_cast<long long>(k),
+                            ref.size(), got.size());
+                ++fails;
+                if (fails > 5)
+                    break;
+            }
+        }
+        std::printf("проверено sq_enum_rows_add: %d\n", cases);
+    }
+
     if (fails == 0)
         std::printf("OK: перечисление special-q совпадает с эталоном\n");
     return fails == 0 ? 0 : 1;

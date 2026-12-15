@@ -677,8 +677,10 @@ constexpr unsigned kSieveHardMaxBits = 512;  // жёсткий предел ре
 constexpr unsigned kGnfsHardMaxBits = 1024;  // предел реализации GNFS (gnfs.hpp)
 constexpr unsigned kSiqsMaxBits = kSieveMaxBits; // совместимость с UI-сообщениями
 // С этой разрядности в авторежиме сначала пробуется GNFS (числовое решето).
-// Пока GNFS остаётся экспериментальным (см. gnfs/README-комментарий в driver.hpp),
+// Пока GNFS остаётся исследовательским (на 160 битах SIQS < 1 с против ~67 с
+// у GNFS; теоретический кроссовер — 320..360+ бит, см. gnfs/README.md),
 // авторежим его не запускает: значение заведомо больше любого входного числа.
+// GNFS доступен только при явном выборе метода.
 constexpr unsigned kGnfsAutoBits = 4096;
 
 // Способ выбора решета (значение совпадает с индексом в GUI):
@@ -897,18 +899,24 @@ std::vector<T> factor_parallel_generic(T n,
             };
 
             // Периодический отчёт решета: "GNFS: решето: have / target
-            // соотношений, ...". Строки "b до ..., сырых ..." не трогаем.
-            if (starts("GNFS: решето: ") && msg.find("соотношений") != std::string::npos) {
-                uint64_t have = 0, target = 0;
-                if (two_numbers_after("GNFS: решето: ", have, target) && target > 0) {
-                    const double local =
-                        std::min(1.0, static_cast<double>(have) / static_cast<double>(target));
-                    progress(0.15 + 0.55 * local, "GNFS: решето");
+            // соотношений, ..." и special-q: "GNFS: special-q: have / target
+            // соотношений, ...". Строки "b до ...", "q до ..." не трогаем.
+            if (starts("GNFS: решето: ") || starts("GNFS: special-q: ")) {
+                if (msg.find("соотношений") != std::string::npos) {
+                    const char *prefix = starts("GNFS: special-q: ")
+                                             ? "GNFS: special-q: "
+                                             : "GNFS: решето: ";
+                    uint64_t have = 0, target = 0;
+                    if (two_numbers_after(prefix, have, target) && target > 0) {
+                        const double local = std::min(
+                            1.0, static_cast<double>(have) / static_cast<double>(target));
+                        progress(0.15 + 0.57 * local, "GNFS: решето");
+                    }
                 }
                 return;
             }
             if (starts("GNFS: фильтрация")) {
-                progress(0.72, "GNFS: фильтрация");
+                progress(0.75, "GNFS: фильтрация");
                 return;
             }
             if (starts("GNFS: Ланцош: итерация")) {
@@ -916,34 +924,30 @@ std::vector<T> factor_parallel_generic(T n,
                 if (two_numbers_after("GNFS: Ланцош: итерация", iter, full) && full > 0) {
                     const double local =
                         std::min(1.0, static_cast<double>(iter) / static_cast<double>(full));
-                    progress(0.75 + 0.15 * local, "GNFS: СЛАУ (Ланцош)");
+                    progress(0.80 + 0.10 * local, "GNFS: СЛАУ (Ланцош)");
                 }
                 return;
             }
-            if (starts("GNFS: Ланцош:")) {
-                progress(0.75, "GNFS: СЛАУ (Ланцош)");
-                return;
-            }
-            if (starts("GNFS: СЛАУ: зависимостей") || starts("GNFS: СЛАУ: блочный Ланцош")) {
-                progress(0.90, "GNFS: СЛАУ");
-                return;
-            }
-            if (starts("GNFS: СЛАУ:")) {
-                uint64_t done = 0, total = 0;
-                if (two_numbers(msg, done, total) && total > 0 && done <= total) {
-                    const double local =
-                        std::min(1.0, static_cast<double>(done) / static_cast<double>(total));
-                    progress(0.75 + 0.15 * local, "GNFS: СЛАУ");
+            if (starts("GNFS: Ланцош") || starts("GNFS: СЛАУ")) {
+                if (starts("GNFS: СЛАУ: зависимостей")
+                    || starts("GNFS: СЛАУ: блочный Ланцош")) {
+                    progress(0.90, "GNFS: СЛАУ");
+                    return;
                 }
+                if (starts("GNFS: СЛАУ:")) {
+                    uint64_t done = 0, total = 0;
+                    if (two_numbers(msg, done, total) && total > 0 && done <= total) {
+                        const double local = std::min(
+                            1.0, static_cast<double>(done) / static_cast<double>(total));
+                        progress(0.80 + 0.10 * local, "GNFS: СЛАУ");
+                        return;
+                    }
+                }
+                progress(0.80, starts("GNFS: Ланцош") ? "GNFS: СЛАУ (Ланцош)" : "GNFS: СЛАУ");
                 return;
             }
-            if (starts("GNFS: корень: кандидат")) {
-                uint64_t k = 0, total = 0;
-                if (two_numbers(msg, k, total) && total > 0) {
-                    const double local =
-                        std::min(1.0, static_cast<double>(k) / static_cast<double>(total));
-                    progress(0.92 + 0.06 * local, "GNFS: корень");
-                }
+            if (starts("GNFS: корень")) {
+                progress(0.93, "GNFS: корень");
                 return;
             }
             if (starts("GNFS: делитель найден"))
