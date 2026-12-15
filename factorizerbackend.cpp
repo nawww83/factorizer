@@ -164,10 +164,12 @@ ValidationResult validateInputNumber(const QString &str, int bitWidth) {
                           .arg(bitLength)
                           .arg(bitWidth);
 
-        if (recommended > 0) {
+        if (recommended > 0 && recommended <= 512) {
             msg += QString("\nРекомендуется переключить разрядность на %1 бит.").arg(recommended);
-        } else {
+        } else if (bitLength > 4096) {
             msg += "\nЧисло превышает максимальную поддерживаемую разрядность (4096 бит).";
+        } else {
+            msg += "\nЧисло превышает максимальную разрядность в интерфейсе (512 бит).";
         }
         return {false, bitLength, msg};
     }
@@ -292,9 +294,11 @@ void FactorizerBackend::generateSemiprime(int bitWidth) {
         using namespace bignum::generic_ecm;
 
         auto progress = [this, bitWidth](uint64_t candidates) {
-            setStatus(QString("Генерация полупростого числа p×q (%1 бит): проверено кандидатов: %2...")
-                          .arg(bitWidth)
-                          .arg(candidates));
+            QMetaObject::invokeMethod(this, [this, bitWidth, candidates]() {
+                setStatus(QString("Генерация полупростого числа p×q (%1 бит): проверено кандидатов: %2...")
+                              .arg(bitWidth)
+                              .arg(candidates));
+            });
         };
 
         // Тип подбираем по диапазону, а запрошенная битность передаётся
@@ -316,17 +320,20 @@ void FactorizerBackend::generateSemiprime(int bitWidth) {
         else
             s = "0";
 
-        bool cancelled = ::u128::Globals::LoadStop();
-        setRunning(false);
-
-        if (!cancelled && s != "0") {
-            setStatus("Генерация завершена: полупростое число p×q готово");
-            emit semiprimeReady(QString::fromStdString(s));
-        } else if (cancelled) {
-            setStatus("Генерация остановлена пользователем");
-        } else {
-            setStatus("Генерация не удалась");
-        }
+        const bool cancelled = ::u128::Globals::LoadStop();
+        const bool ok = !cancelled && s != "0";
+        const QString result = ok ? QString::fromStdString(s) : QString();
+        QMetaObject::invokeMethod(this, [this, cancelled, ok, result]() {
+            setRunning(false);
+            if (ok) {
+                setStatus("Генерация завершена: полупростое число p×q готово");
+                emit semiprimeReady(result);
+            } else if (cancelled) {
+                setStatus("Генерация остановлена пользователем");
+            } else {
+                setStatus("Генерация не удалась");
+            }
+        });
     }).detach();
 }
 
