@@ -673,7 +673,8 @@ std::optional<T> ecm_parallel(const T& n,
 //  - В авторежиме решето запускается до kSieveMaxBits (320 бит): выше время
 //    растёт очень быстро, и сутки на число — не результат.
 constexpr unsigned kSieveMaxBits = 320;      // авторежим
-constexpr unsigned kSieveHardMaxBits = 512;  // жёсткий предел реализации
+constexpr unsigned kSieveHardMaxBits = 512;  // жёсткий предел реализации SIQS
+constexpr unsigned kGnfsHardMaxBits = 1024;  // предел реализации GNFS (gnfs.hpp)
 constexpr unsigned kSiqsMaxBits = kSieveMaxBits; // совместимость с UI-сообщениями
 // С этой разрядности в авторежиме сначала пробуется GNFS (числовое решето).
 // Пока GNFS остаётся экспериментальным (см. gnfs/README-комментарий в driver.hpp),
@@ -848,10 +849,10 @@ std::vector<T> factor_parallel_generic(T n,
     //     явном выборе метода: на 320-400 битах он требует минут, поэтому в
     //     авторежиме по-прежнему работает SIQS.
     auto try_gnfs = [&](bool force) -> bool {
-        if (n_bits > 512) {
+        if (n_bits > kGnfsHardMaxBits) {
             if (status_cb)
                 status_cb("GNFS пропущен: " + std::to_string(n_bits) + " бит превышает предел "
-                          + std::to_string(kSieveHardMaxBits) + " бит.");
+                          + std::to_string(kGnfsHardMaxBits) + " бит.");
             return false;
         }
         if (status_cb)
@@ -859,13 +860,97 @@ std::vector<T> factor_parallel_generic(T n,
         if (profiler)
             profiler->start_stage("GNFS (числовое решето)");
 
-        auto gnfs_progress = [&](const std::string &stage) {
-            // Внутренний прогресс GNFS не нормирован по фазам, поэтому полосу
-            // двигаем грубо: 14% старт, 96% при выходе.
-            (void)stage;
+        // Прогресс GNFS приходит только структурированными строками статуса,
+        // отдельного канала у gnfs::factor нет. Разбираем их и двигаем полосу
+        // 14%..99%: иначе на 10-минутном прогоне индикатор стоит на месте.
+        auto gnfs_status = [&](const std::string &msg) {
+            if (status_cb)
+                status_cb(msg);
+            if (!progress_cb)
+                return;
+            // Первые два натуральных числа строки (начиная с любой позиции).
+            auto two_numbers = [](const std::string &s, uint64_t &a, uint64_t &b) {
+                size_t pos = 0;
+                auto read = [&](uint64_t &v) {
+                    while (pos < s.size() && (s[pos] < '0' || s[pos] > '9'))
+                        ++pos;
+                    if (pos >= s.size())
+                        return false;
+                    v = 0;
+                    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                        v = v * 10 + static_cast<uint64_t>(s[pos] - '0');
+                        ++pos;
+                    }
+                    return true;
+                };
+                return read(a) && read(b);
+            };
+            auto starts = [&](const char *prefix) {
+                return msg.compare(0, std::char_traits<char>::length(prefix), prefix) == 0;
+            };
+            auto two_numbers_after = [&](const char *prefix, uint64_t &a, uint64_t &b) {
+                const size_t n = std::char_traits<char>::length(prefix);
+                if (msg.compare(0, n, prefix) != 0)
+                    return false;
+                const std::string tail = msg.substr(n);
+                return two_numbers(tail, a, b);
+            };
+
+            // Периодический отчёт решета: "GNFS: решето: have / target
+            // соотношений, ...". Строки "b до ..., сырых ..." не трогаем.
+            if (starts("GNFS: решето: ") && msg.find("соотношений") != std::string::npos) {
+                uint64_t have = 0, target = 0;
+                if (two_numbers_after("GNFS: решето: ", have, target) && target > 0) {
+                    const double local =
+                        std::min(1.0, static_cast<double>(have) / static_cast<double>(target));
+                    progress(0.15 + 0.55 * local, "GNFS: решето");
+                }
+                return;
+            }
+            if (starts("GNFS: фильтрация")) {
+                progress(0.72, "GNFS: фильтрация");
+                return;
+            }
+            if (starts("GNFS: Ланцош: итерация")) {
+                uint64_t iter = 0, full = 0;
+                if (two_numbers_after("GNFS: Ланцош: итерация", iter, full) && full > 0) {
+                    const double local =
+                        std::min(1.0, static_cast<double>(iter) / static_cast<double>(full));
+                    progress(0.75 + 0.15 * local, "GNFS: СЛАУ (Ланцош)");
+                }
+                return;
+            }
+            if (starts("GNFS: Ланцош:")) {
+                progress(0.75, "GNFS: СЛАУ (Ланцош)");
+                return;
+            }
+            if (starts("GNFS: СЛАУ: зависимостей") || starts("GNFS: СЛАУ: блочный Ланцош")) {
+                progress(0.90, "GNFS: СЛАУ");
+                return;
+            }
+            if (starts("GNFS: СЛАУ:")) {
+                uint64_t done = 0, total = 0;
+                if (two_numbers(msg, done, total) && total > 0 && done <= total) {
+                    const double local =
+                        std::min(1.0, static_cast<double>(done) / static_cast<double>(total));
+                    progress(0.75 + 0.15 * local, "GNFS: СЛАУ");
+                }
+                return;
+            }
+            if (starts("GNFS: корень: кандидат")) {
+                uint64_t k = 0, total = 0;
+                if (two_numbers(msg, k, total) && total > 0) {
+                    const double local =
+                        std::min(1.0, static_cast<double>(k) / static_cast<double>(total));
+                    progress(0.92 + 0.06 * local, "GNFS: корень");
+                }
+                return;
+            }
+            if (starts("GNFS: делитель найден"))
+                progress(0.99, "GNFS: делитель найден");
         };
-        (void)gnfs_progress;
-        auto gnfs_res = ::bignum::gnfs::factor(n, status_cb, force);
+        progress(0.14, "GNFS: подготовка");
+        auto gnfs_res = ::bignum::gnfs::factor(n, gnfs_status, force);
         if (!gnfs_res.has_value())
             return false;
 

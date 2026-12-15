@@ -4,6 +4,9 @@
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
+#include <atomic>
+#include <thread>
+
 class FactorizerBackend : public QObject
 {
     Q_OBJECT
@@ -35,10 +38,10 @@ public:
     bool isDarkMode() const;
     void setDarkMode(bool val);
 
-    // Способ факторизации: 0 — авто (решето SIQS до 320 бит, ECM-лестница только
-    // выше этого предела), 1 — принудительно SIQS. Явный выбор снимает ограничение
-    // по разрядности: пользователь сам решает, что готов ждать (жёсткий предел —
-    // 512 бит).
+    // Способ факторизации: 0 — авто (SIQS до 320 бит, выше — ECM-лестница),
+    // 1 — принудительно SIQS (жёсткий предел 512 бит), 2 — принудительно GNFS
+    // (80..1024 бит). Явный выбор снимает ограничение авторежима: пользователь
+    // сам решает, что готов ждать.
     int method() const { return m_method; }
     void setMethod(int val);
 
@@ -59,6 +62,9 @@ signals:
     void semiprimeReady(const QString &number);
 
 private:
+    // Дожидается завершения предыдущего рабочего потока (при закрытии окна и
+    // перед новым запуском), чтобы он не обращался к уже удалённому this.
+    void joinWorkerThread();
     void setRunning(bool running);
     void setStatus(const QString &status);
     void setWarning(const QString &warning);
@@ -70,6 +76,7 @@ private:
     bool m_darkMode = true;
     int m_method = 0; // 0 — авто, 1 — принудительно SIQS
     std::atomic<bool> m_userStopped{false};
+    std::thread m_workerThread;
     QString m_statusText = "Готов к работе";
     QString m_warningText;
     QString m_resultText;

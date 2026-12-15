@@ -744,54 +744,34 @@ inline GnfsParams choose_params(u32 bits)
 template <typename T>
 inline T integer_root(const T &n, u32 d)
 {
-    if (n <= T(1) || d == 0)
+    if (n <= T(1) || d <= 1)
         return n;
-    if (d == 1)
-        return n;
-    // Начальное приближение по числу бит, затем Ньютон с проверкой.
-    const u32 bits = n.bit_width();
-    u32 rb = (bits + d - 1) / d + 1;
-    T x = T(1) << rb;
-    for (int it = 0; it < 200; ++it) {
-        T pow = T(1);
-        bool over = false;
-        for (u32 i = 0; i < d - 1; ++i) {
-            if (pow > ::bignum::ops::div_q(~T(0), x)) {
-                over = true;
-                break;
-            }
-            pow = pow * x;
-        }
-        if (over)
-            break;
-        // f = x^d - n; f' = d*x^(d-1)
-        T xd = pow * x;
-        T num = (xd >= n) ? (xd - n) : T(0);
-        if (num.is_zero())
-            return x;
-        T denom = pow * T(d);
-        if (denom.is_zero())
-            break;
-        T step = ::bignum::ops::div_q(num, denom);
-        if (step.is_zero())
-            break;
-        T nx = (x >= step) ? (x - step) : T(0);
-        if (nx >= x)
-            break;
-        x = nx;
-    }
-    // Коррекция вверх/вниз.
-    auto pow_d = [&](const T &v) {
+    // Бинарный поиск наибольшего x с x^d <= n. Сравнение степени идёт через
+    // деление (r <= limit / v), а не через произведение: для 128-битного n при
+    // d = 4 верхняя граница 2^32 даёт x^d = 2^128 и переполняет T, из-за чего
+    // прежний Ньютон возвращал 2^33 и выбор полинома падал.
+    auto pow_le = [&](const T &v, const T &limit) {
+        if (v.is_zero())
+            return true;
         T r(1);
-        for (u32 i = 0; i < d; ++i)
+        for (u32 i = 0; i < d; ++i) {
+            if (r > ::bignum::ops::div_q(limit, v))
+                return false;
             r = r * v;
-        return r;
+        }
+        return true;
     };
-    while (!x.is_zero() && pow_d(x) > n)
-        x = x - T(1);
-    while (pow_d(x + T(1)) <= n)
-        x = x + T(1);
-    return x;
+    const u32 bits = n.bit_width();
+    T lo(0);
+    T hi = T(1) << ((bits + d - 1) / d);
+    while (lo < hi) {
+        T mid = lo + ::bignum::ops::div_q(hi - lo + T(1), T(2));
+        if (pow_le(mid, n))
+            lo = mid;
+        else
+            hi = mid - T(1);
+    }
+    return lo;
 }
 
 template <typename T>

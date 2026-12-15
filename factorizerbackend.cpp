@@ -36,7 +36,7 @@ T get_random_full() {
 }
 
 // Случайное число с ровно bits битами (bits <= 0 — полная ширина типа T).
-// UI позволяет произвольную разрядность 64..512, поэтому полное число
+// UI позволяет произвольную разрядность 64..4096, поэтому полное число
 // усекается до нужного размера, а старший бит ставится заново —
 // иначе разрядность результата не совпала бы с выбранной.
 template <typename T>
@@ -153,24 +153,16 @@ ValidationResult validateInputNumber(const QString &str, int bitWidth) {
     size_t bitLength = (limbs.size() - 1) * 32 + (32 - std::countl_zero(limbs.back()));
 
     if (static_cast<int>(bitLength) > bitWidth) {
-        int recommended = 0;
-        if (bitLength <= 256) recommended = 256;
-        else if (bitLength <= 512) recommended = 512;
-        else if (bitLength <= 1024) recommended = 1024;
-        else if (bitLength <= 2048) recommended = 2048;
-        else if (bitLength <= 4096) recommended = 4096;
-
         QString msg = QString("Ошибка: число требует %1 бит, что превышает выбранную настройку (%2 бит).")
                           .arg(bitLength)
                           .arg(bitWidth);
 
-        if (recommended > 0 && recommended <= 512) {
-            msg += QString("\nРекомендуется переключить разрядность на %1 бит.").arg(recommended);
-        } else if (bitLength > 4096) {
+        // SpinBox поддерживает произвольную разрядность 64..4096, поэтому
+        // рекомендуем ровно столько бит, сколько нужно числу.
+        if (bitLength > 4096)
             msg += "\nЧисло превышает максимальную поддерживаемую разрядность (4096 бит).";
-        } else {
-            msg += "\nЧисло превышает максимальную разрядность в интерфейсе (512 бит).";
-        }
+        else
+            msg += QString("\nРекомендуется переключить разрядность на %1 бит.").arg(bitLength);
         return {false, bitLength, msg};
     }
 
@@ -190,7 +182,19 @@ FactorizerBackend::FactorizerBackend(QObject *parent)
 }
 
 FactorizerBackend::~FactorizerBackend() {
-    stop();
+    joinWorkerThread();
+}
+
+void FactorizerBackend::joinWorkerThread() {
+    if (!m_workerThread.joinable())
+        return;
+    // Если работа ещё идёт, просим её остановиться и ждём выхода из потока:
+    // иначе он может вызвать QMetaObject::invokeMethod на удалённом this.
+    if (m_isRunning) {
+        m_userStopped.store(true);
+        ::u128::Globals::SetStop(true);
+    }
+    m_workerThread.join();
 }
 
 bool FactorizerBackend::isDarkMode() const
@@ -260,7 +264,7 @@ QString FactorizerBackend::generateRandomNumber(int bitWidth) {
     using namespace bignum::generic_ecm;
 
     // Тип подбираем по диапазону: UI разрешает произвольную разрядность
-    // 64..512, поэтому точный switch (128/256/512/...) больше не подходит.
+    // 64..4096, поэтому точный switch (128/256/512/...) больше не подходит.
     // Число генерируется ровно такой битности, какая выбрана.
     std::string s;
     if (bitWidth <= 128)
@@ -283,6 +287,10 @@ QString FactorizerBackend::generateRandomNumber(int bitWidth) {
 void FactorizerBackend::generateSemiprime(int bitWidth) {
     if (m_isRunning) return;
 
+    // Предыдущий поток мог уже выставить isRunning=false, но ещё не выйти из
+    // функции: перед новым запуском его обязательно join-им.
+    joinWorkerThread();
+
     setRunning(true);
     setStatus(QString("Генерация полупростого числа: p×q (%1 бит)...").arg(bitWidth));
     setWarning(QString());
@@ -290,7 +298,7 @@ void FactorizerBackend::generateSemiprime(int bitWidth) {
     m_userStopped.store(false);
     ::u128::Globals::SetStop(false);
 
-    std::thread([this, bitWidth]() {
+    m_workerThread = std::thread([this, bitWidth]() {
         using namespace bignum::generic_ecm;
 
         auto progress = [this, bitWidth](uint64_t candidates) {
@@ -334,7 +342,7 @@ void FactorizerBackend::generateSemiprime(int bitWidth) {
                 setStatus("Генерация не удалась");
             }
         });
-    }).detach();
+    });
 }
 
 int FactorizerBackend::getBitLength(const QString &numberStr)
@@ -356,6 +364,10 @@ void FactorizerBackend::stop() {
 void FactorizerBackend::startFactorization(const QString &numberStr, int bitWidth) {
     if (m_isRunning) return;
 
+    // Предыдущий поток мог уже выставить isRunning=false, но ещё не выйти из
+    // функции: перед новым запуском его обязательно join-им.
+    joinWorkerThread();
+
     ValidationResult val = validateInputNumber(numberStr, bitWidth);
     if (!val.ok) {
         setResult(val.errorMessage);
@@ -375,9 +387,13 @@ void FactorizerBackend::startFactorization(const QString &numberStr, int bitWidt
     // осиливает.
     QString ecmNote;
     if (method == 1)
-        ecmNote = ", метод: SIQS (без ограничения по разрядности)";
+        ecmNote = (val.bitLength <= ::bignum::generic_ecm::kSieveHardMaxBits)
+                      ? ", метод: SIQS (без ограничения по разрядности)"
+                      : ", метод: SIQS (выше 512 бит не применяется)";
     else if (method == 2)
-        ecmNote = ", метод: GNFS (числовое решето)";
+        ecmNote = (val.bitLength <= ::bignum::generic_ecm::kGnfsHardMaxBits)
+                      ? ", метод: GNFS (числовое решето)"
+                      : ", метод: GNFS (выше 1024 бит не применяется)";
     else if (val.bitLength <= ::bignum::generic_ecm::kGnfsAutoBits)
         ecmNote = ", метод: SIQS (решето)";
     else if (val.bitLength <= ::bignum::generic_ecm::kSieveMaxBits)
@@ -403,7 +419,7 @@ void FactorizerBackend::startFactorization(const QString &numberStr, int bitWidt
     std::string stdStr = numberStr.trimmed().toStdString();
     const int numberBits = static_cast<int>(val.bitLength);
 
-    std::thread([this, stdStr, numberBits, method]() {
+    m_workerThread = std::thread([this, stdStr, numberBits, method]() {
         using namespace bignum::generic_ecm;
         QElapsedTimer timer;
         timer.start();
@@ -480,7 +496,7 @@ void FactorizerBackend::startFactorization(const QString &numberStr, int bitWidt
 
         try {
             // Тип бигинта выбираем по фактической битности числа, а не по
-            // выбранной в UI разрядности: теперь она произвольная (64..512),
+            // выбранной в UI разрядности: теперь она произвольная (64..4096),
             // а число должно помещаться в тип с запасом на промежуточные
             // значения методов факторизации.
             auto run = [&](auto tag) {
@@ -517,5 +533,5 @@ void FactorizerBackend::startFactorization(const QString &numberStr, int bitWidt
                 setProgress(1.0);
             setRunning(false);
         });
-    }).detach();
+    });
 }
