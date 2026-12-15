@@ -323,7 +323,7 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
     say("GNFS: нужно полных строк " + std::to_string(need_rows) + " (столбцов "
         + std::to_string(columns) + ")");
 
-    std::vector<Relation> full;
+    const std::vector<Relation> *full = nullptr;
     size_t raw_target = static_cast<size_t>(need_rows * params.raw_factor);
     const u32 max_b = params.max_b;
 
@@ -482,11 +482,11 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         // проверок кнопка «Стоп» на них не реагирует.
         if (stop_requested())
             return std::nullopt;
-        full = engine.full();
+        full = &engine.full();
 
         // --- матрица и СЛАУ -------------------------------------------------
         u32 ncols = 0;
-        auto rows = build_matrix<T>(full, fb, model.real_roots, ncols, lc_parity);
+        auto rows = build_matrix<T>(*full, fb, model.real_roots, ncols, lc_parity);
         if (stop_requested())
             return std::nullopt;
         if (const char *dump = std::getenv("GNFS_DUMP_MATRIX")) {
@@ -652,9 +652,9 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             std::vector<const Relation *> dep;
             dep.reserve(candidates[k].size());
             for (u32 idx : candidates[k]) {
-                if (idx >= full.size())
+                if (idx >= full->size())
                     continue;
-                dep.push_back(&full[idx]);
+                dep.push_back(&(*full)[idx]);
             }
             if (dep.empty())
                 continue;

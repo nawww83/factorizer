@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <queue>
 #include <optional>
 
@@ -243,6 +244,16 @@ struct FilterResult
 };
 
 // Потоковый фильтр больших простых.
+//
+// Исходные соотношения (листья дерева склеек) хранятся НЕ как vector<Relation>:
+// у Relation семь векторов (168 байт одних заголовков), и на 16 млн строк это
+// 2.8 ГБ только на пустые структуры плюс сотни миллионов мелких блоков в куче.
+// Здесь всё лежит в плоском CSR-пуле: по одному общему массиву на каждый вид
+// данных и компактная запись LeafEntry со смещением и длиной (32 байта).
+// Мёртвые листья (синглетоны) зануляются и не материализуются, а когда их
+// становится больше половины, пулы уплотняются — память пропорциональна числу
+// ЖИВЫХ строк, а не числу просмотренных. Деструктор сводится к нескольким
+// большим free(), без обхода миллионов отдельных векторов.
 class FilterEngine
 {
 public:
@@ -250,12 +261,12 @@ public:
     {
         ++m_input;
         relation_odd_lps(r, m_lps_buf);
-        const i32 leaf = static_cast<i32>(m_leaf.size());
-        m_leaf.push_back(std::move(r));
         if (m_lps_buf.empty()) {
-            m_full_rows.push_back(-1 - leaf); // полноценный лист дерева
+            // Сразу полная строка: лист хранить незачем.
+            m_full_rows.push_back(std::move(r));
             return;
         }
+        const i32 leaf = static_cast<i32>(add_leaf(r));
         const u32 id = static_cast<u32>(m_lps_off.size());
         append_row_lps(m_lps_buf);
         m_row_node.push_back(-1 - leaf); // лист
@@ -295,19 +306,25 @@ public:
         }
         work();
         // После склеек часть соотношений стала бесполезной (LP без пары).
-        // Освобождаем их память под порогом: на миллионах сырых строк это
-        // гигабайты. Порог нужен потому, что синглетон может дождаться пары в
-        // следующей порции решета — рвём его только при нехватке памяти.
+        // Освобождаем их под порогом: на миллионах сырых строк это гигабайты.
+        // Порог нужен потому, что синглетон может дождаться пары в следующей
+        // порции решета — рвём его только при нехватке памяти.
         if (m_leaf.size() >= prunable_leaves())
             m_pruned_total += prune_singletons();
+        // Пулы плоские и пополняются в конец, поэтому зануления листа память не
+        // возвращает. Когда мёртвых больше половины, уплотняем: иначе к концу
+        // 200-битного прогона накапливаются все 16 млн просмотренных строк.
+        // Порог переопределяется GNFS_COMPACT_AT (для замеров и тестов).
+        if (m_leaf.size() >= compact_at() && m_live_leaves * 2 < m_leaf.size())
+            compact();
     }
 
     // Освободить память «синглетонов».
     //
     // Если LP встречается ровно в одной живой строке, пары для него нет и
     // строка уже не станет полной. В матрицу такие строки не попадают, но их
-    // исходные соотношения (векторы a,b и разложения) висят в m_leaf. Помечаем
-    // строку мёртвой и очищаем соотношение, освобождая его векторы.
+    // исходные соотношения (показатели и пары a,b) занимали пул. Помечаем
+    // строку мёртвой и освобождаем лист.
     //
     // Трогаем только листья (m_is_leaf): на строки, полученные склейкой,
     // ссылается дерево склеек (m_nodes), и очищать их нельзя.
@@ -325,25 +342,17 @@ public:
                 continue;
             m_alive[id] = 0;
             m_is_leaf[id] = 0;
-            m_leaf[static_cast<size_t>(-1 - m_row_node[id])] = Relation{};
+            free_leaf(static_cast<u32>(-1 - m_row_node[id]));
             ++freed;
         }
         m_alive_hint = (m_alive_hint > freed) ? m_alive_hint - freed : 0;
         return freed;
     }
 
-    // Полные строки (материализуются по требованию).
-    std::vector<Relation> full()
-    {
-        std::vector<Relation> out;
-        out.reserve(m_full_rows.size());
-        for (size_t i = 0; i < m_full_rows.size(); ++i) {
-            if ((i & 0xFFF) == 0 && stop_requested())
-                break;
-            out.push_back(materialize(m_full_rows[i]));
-        }
-        return out;
-    }
+    // Полные строки. Материализуются сразу при склейке (см. work()), поэтому
+    // здесь достаточно вернуть ссылку — копия на 138 тыс. строк стоила бы
+    // сотни мегабайт.
+    const std::vector<Relation> &full() const { return m_full_rows; }
 
     size_t full_count() const { return m_full_rows.size(); }
     size_t input() const { return m_input; }
@@ -351,6 +360,15 @@ public:
     size_t lp_columns() const { return m_adj.keys(); }
     size_t alive() const { return m_alive_hint; }
     size_t pruned() const { return m_pruned_total; }
+    size_t live_leaves() const { return m_live_leaves; }
+    // Сколько байт занимают пулы листьев (для диагностики памяти).
+    size_t leaf_pool_bytes() const
+    {
+        return m_leaf.size() * sizeof(LeafEntry) + m_idx_pool.size() * sizeof(u32)
+               + m_pow_pool.size() * sizeof(u16) + m_lpr_pool.size() * sizeof(m_lpr_pool[0])
+               + m_lpa_pool.size() * sizeof(m_lpa_pool[0])
+               + m_ab_pool.size() * sizeof(m_ab_pool[0]);
+    }
 
     // Порог, после которого начинаем рвать синглетоны: память важнее пары,
     // которая может прийти со следующей порцией решета. Переопределяется
@@ -361,6 +379,17 @@ public:
             if (const char *s = std::getenv("GNFS_PRUNE_AT"))
                 return static_cast<size_t>(std::strtoull(s, nullptr, 10));
             return size_t{4000000};
+        }();
+        return v;
+    }
+
+    // Порог включения уплотнения пулов (по умолчанию 2^20 листьев).
+    static size_t compact_at()
+    {
+        static const size_t v = [] {
+            if (const char *s = std::getenv("GNFS_COMPACT_AT"))
+                return static_cast<size_t>(std::strtoull(s, nullptr, 10));
+            return size_t{1} << 20;
         }();
         return v;
     }
@@ -382,7 +411,29 @@ private:
     // не станут полными, а цепочки склеек от них растут неограниченно.
     static constexpr size_t kMaxRowLps = 48;
 
-    std::vector<Relation> m_leaf;             // исходные соотношения
+    static constexpr u32 kLeafDead = 0xFFFFFFFFu;
+    static constexpr i32 kDeadNode = std::numeric_limits<i32>::min();
+    static constexpr u16 kLeafOccupied = 4;
+
+    // Плоская запись листа: смещение и длина в общих пулах.
+    //   0 — rat_idx/rat_pow, 1 — alg_idx/alg_pow, 2 — lp_rat, 3 — lp_alg, 4 — ab.
+    // Смещения показателей совпадают со смещениями индексов: массивы
+    // пополняются синхронно, просто лежат в разных пулах (u32 и u16).
+    struct LeafEntry
+    {
+        u32 off[5];
+        u16 len[5];
+        u16 flags; // бит 0 — rat_neg, бит 1 — alg_neg, бит 2 — лист жив
+    };
+
+    std::vector<LeafEntry> m_leaf;             // плоские записи исходных строк
+    std::vector<u32> m_idx_pool;               // rat_idx и alg_idx
+    std::vector<u16> m_pow_pool;               // rat_pow и alg_pow
+    std::vector<std::pair<u32, u16>> m_lpr_pool;
+    std::vector<std::pair<u64, u16>> m_lpa_pool;
+    std::vector<std::pair<i64, u32>> m_ab_pool;
+    size_t m_live_leaves = 0;
+
     std::vector<i32> m_row_node;              // строка -> узел дерева склеек
     // LP с нечётной степенью: строки лежат подряд в одном пуле (CSR-вид),
     // m_lps_off/m_lps_len — смещение и длина списка строки. Плоское хранение
@@ -392,7 +443,7 @@ private:
     std::vector<char> m_alive;                // строка ещё не склеена
     std::vector<char> m_is_leaf;              // строка — исходное соотношение
     std::vector<std::pair<i32, i32>> m_nodes; // внутренние узлы (a,b)
-    std::vector<i32> m_full_rows;             // узлы полных строк
+    std::vector<Relation> m_full_rows;        // готовые полные строки
 
     LpAdj m_adj;
     using Item = std::pair<u32, u32>; // (длина списка, слот ключа)
@@ -421,17 +472,195 @@ private:
     size_t m_merged = 0;
     size_t m_alive_hint = 0;
 
-    // Развернуть дерево склеек в готовое соотношение.
-    Relation materialize(i32 node) const
+    // --- плоское хранение листьев -----------------------------------------
+
+    static const u32 *at(const std::vector<u32> &v, u32 off)
+    {
+        return v.empty() ? nullptr : v.data() + off;
+    }
+    static const u16 *at(const std::vector<u16> &v, u32 off)
+    {
+        return v.empty() ? nullptr : v.data() + off;
+    }
+    static const std::pair<u32, u16> *at(const std::vector<std::pair<u32, u16>> &v, u32 off)
+    {
+        return v.empty() ? nullptr : v.data() + off;
+    }
+    static const std::pair<u64, u16> *at(const std::vector<std::pair<u64, u16>> &v, u32 off)
+    {
+        return v.empty() ? nullptr : v.data() + off;
+    }
+    static const std::pair<i64, u32> *at(const std::vector<std::pair<i64, u32>> &v, u32 off)
+    {
+        return v.empty() ? nullptr : v.data() + off;
+    }
+
+    u32 add_leaf(const Relation &r)
+    {
+        LeafEntry e{};
+        e.flags = kLeafOccupied;
+        if (r.rat_neg)
+            e.flags |= 1;
+        if (r.alg_neg)
+            e.flags |= 2;
+
+        e.off[0] = static_cast<u32>(m_idx_pool.size());
+        e.len[0] = static_cast<u16>(r.rat_idx.size());
+        m_idx_pool.insert(m_idx_pool.end(), r.rat_idx.begin(), r.rat_idx.end());
+        m_pow_pool.insert(m_pow_pool.end(), r.rat_pow.begin(), r.rat_pow.end());
+
+        e.off[1] = static_cast<u32>(m_idx_pool.size());
+        e.len[1] = static_cast<u16>(r.alg_idx.size());
+        m_idx_pool.insert(m_idx_pool.end(), r.alg_idx.begin(), r.alg_idx.end());
+        m_pow_pool.insert(m_pow_pool.end(), r.alg_pow.begin(), r.alg_pow.end());
+
+        e.off[2] = static_cast<u32>(m_lpr_pool.size());
+        e.len[2] = static_cast<u16>(r.lp_rat.size());
+        m_lpr_pool.insert(m_lpr_pool.end(), r.lp_rat.begin(), r.lp_rat.end());
+
+        e.off[3] = static_cast<u32>(m_lpa_pool.size());
+        e.len[3] = static_cast<u16>(r.lp_alg.size());
+        m_lpa_pool.insert(m_lpa_pool.end(), r.lp_alg.begin(), r.lp_alg.end());
+
+        e.off[4] = static_cast<u32>(m_ab_pool.size());
+        e.len[4] = static_cast<u16>(r.ab.size());
+        m_ab_pool.insert(m_ab_pool.end(), r.ab.begin(), r.ab.end());
+
+        m_leaf.push_back(e);
+        ++m_live_leaves;
+        return static_cast<u32>(m_leaf.size() - 1);
+    }
+
+    // Занулить мёртвый лист. Память в пуле освободит compact().
+    void free_leaf(u32 idx)
+    {
+        LeafEntry &e = m_leaf[idx];
+        if (!(e.flags & kLeafOccupied))
+            return;
+        e.flags = 0;
+        for (int k = 0; k < 5; ++k)
+            e.len[k] = 0;
+        --m_live_leaves;
+    }
+
+    RelationSpan leaf_span(u32 idx) const
+    {
+        const LeafEntry &e = m_leaf[idx];
+        RelationSpan s;
+        s.rat_idx = at(m_idx_pool, e.off[0]);
+        s.rat_pow = at(m_pow_pool, e.off[0]);
+        s.rat_n = e.len[0];
+        s.alg_idx = at(m_idx_pool, e.off[1]);
+        s.alg_pow = at(m_pow_pool, e.off[1]);
+        s.alg_n = e.len[1];
+        s.lp_rat = at(m_lpr_pool, e.off[2]);
+        s.lp_rat_n = e.len[2];
+        s.lp_alg = at(m_lpa_pool, e.off[3]);
+        s.lp_alg_n = e.len[3];
+        s.ab = at(m_ab_pool, e.off[4]);
+        s.ab_n = e.len[4];
+        s.rat_neg = (e.flags & 1u) != 0;
+        s.alg_neg = (e.flags & 2u) != 0;
+        return s;
+    }
+
+    // Уплотнить пулы: оставить только живые листья и перенумеровать их в
+    // дереве склеек (листовой узел кодируется как -1-index).
+    void compact()
+    {
+        std::vector<u32> remap(m_leaf.size(), kLeafDead);
+        std::vector<LeafEntry> leaf;
+        std::vector<u32> idx;
+        std::vector<u16> pow;
+        std::vector<std::pair<u32, u16>> lpr;
+        std::vector<std::pair<u64, u16>> lpa;
+        std::vector<std::pair<i64, u32>> ab;
+        const size_t live = m_live_leaves;
+        leaf.reserve(live);
+        idx.reserve(live * 4);
+        pow.reserve(live * 4);
+        lpr.reserve(live * 2);
+        lpa.reserve(live * 2);
+        ab.reserve(live);
+
+        for (u32 i = 0; i < m_leaf.size(); ++i) {
+            const LeafEntry &e = m_leaf[i];
+            if (!(e.flags & kLeafOccupied))
+                continue;
+            LeafEntry ne{};
+            ne.flags = e.flags;
+
+            ne.off[0] = static_cast<u32>(idx.size());
+            ne.len[0] = e.len[0];
+            idx.insert(idx.end(), m_idx_pool.begin() + e.off[0],
+                       m_idx_pool.begin() + e.off[0] + e.len[0]);
+            pow.insert(pow.end(), m_pow_pool.begin() + e.off[0],
+                       m_pow_pool.begin() + e.off[0] + e.len[0]);
+
+            ne.off[1] = static_cast<u32>(idx.size());
+            ne.len[1] = e.len[1];
+            idx.insert(idx.end(), m_idx_pool.begin() + e.off[1],
+                       m_idx_pool.begin() + e.off[1] + e.len[1]);
+            pow.insert(pow.end(), m_pow_pool.begin() + e.off[1],
+                       m_pow_pool.begin() + e.off[1] + e.len[1]);
+
+            ne.off[2] = static_cast<u32>(lpr.size());
+            ne.len[2] = e.len[2];
+            lpr.insert(lpr.end(), m_lpr_pool.begin() + e.off[2],
+                       m_lpr_pool.begin() + e.off[2] + e.len[2]);
+
+            ne.off[3] = static_cast<u32>(lpa.size());
+            ne.len[3] = e.len[3];
+            lpa.insert(lpa.end(), m_lpa_pool.begin() + e.off[3],
+                       m_lpa_pool.begin() + e.off[3] + e.len[3]);
+
+            ne.off[4] = static_cast<u32>(ab.size());
+            ne.len[4] = e.len[4];
+            ab.insert(ab.end(), m_ab_pool.begin() + e.off[4],
+                      m_ab_pool.begin() + e.off[4] + e.len[4]);
+
+            remap[i] = static_cast<u32>(leaf.size());
+            leaf.push_back(ne);
+        }
+
+        auto remap_node = [&](i32 v) -> i32 {
+            if (v >= 0)
+                return v; // внутренний узел: номер не меняется
+            const u32 l = static_cast<u32>(-1 - v);
+            const u32 m = (l < remap.size()) ? remap[l] : kLeafDead;
+            return (m == kLeafDead) ? kDeadNode : -1 - static_cast<i32>(m);
+        };
+        for (auto &nd : m_nodes) {
+            nd.first = remap_node(nd.first);
+            nd.second = remap_node(nd.second);
+        }
+        for (auto &nd : m_row_node)
+            nd = remap_node(nd);
+
+        m_idx_pool = std::move(idx);
+        m_pow_pool = std::move(pow);
+        m_lpr_pool = std::move(lpr);
+        m_lpa_pool = std::move(lpa);
+        m_ab_pool = std::move(ab);
+        m_leaf = std::move(leaf);
+        m_live_leaves = m_leaf.size();
+    }
+
+    // Развернуть дерево склеек в готовое соотношение и освободить его листья:
+    // после материализации полной строки исходные соотношения больше не нужны,
+    // а их данные занимают большую часть памяти фильтра.
+    Relation materialize_release(i32 node)
     {
         std::vector<i32> stack;
-        std::vector<const Relation *> leaves;
+        std::vector<u32> leaves;
         stack.push_back(node);
         while (!stack.empty()) {
             const i32 n = stack.back();
             stack.pop_back();
+            if (n == kDeadNode)
+                continue;
             if (n < 0) {
-                leaves.push_back(&m_leaf[static_cast<size_t>(-1 - n)]);
+                leaves.push_back(static_cast<u32>(-1 - n));
             } else {
                 const auto &nd = m_nodes[static_cast<size_t>(n)];
                 stack.push_back(nd.first);
@@ -440,9 +669,11 @@ private:
         }
         if (leaves.empty())
             return Relation{};
-        Relation out = *leaves[0];
+        Relation out = relation_from_span(leaf_span(leaves[0]));
         for (size_t i = 1; i < leaves.size(); ++i)
-            out = merge_relations(out, *leaves[i]);
+            out = merge_relations(out, leaf_span(leaves[i]));
+        for (u32 l : leaves)
+            free_leaf(l);
         return out;
     }
 
@@ -487,7 +718,7 @@ private:
             ++m_merged;
 
             if (m_merged_buf.empty()) {
-                m_full_rows.push_back(node);
+                m_full_rows.push_back(materialize_release(node));
                 continue;
             }
 

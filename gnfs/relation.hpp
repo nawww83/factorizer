@@ -45,14 +45,82 @@ struct Relation
     size_t total_ab() const { return ab.size(); }
 };
 
-inline void merge_pairs(const std::vector<u32> &ia, const std::vector<u16> &ea,
-                        const std::vector<u32> &ib, const std::vector<u16> &eb,
+// Представление соотношения «на месте»: те же поля, но указателями и длинами.
+// Нужно, чтобы фильтр мог хранить миллионы исходных соотношений в общем
+// плоском пуле (без vector в каждом) и всё же склеивать их по общим правилам.
+struct RelationSpan
+{
+    const u32 *rat_idx = nullptr;
+    const u16 *rat_pow = nullptr;
+    u32 rat_n = 0;
+    const u32 *alg_idx = nullptr;
+    const u16 *alg_pow = nullptr;
+    u32 alg_n = 0;
+    const std::pair<u32, u16> *lp_rat = nullptr;
+    u32 lp_rat_n = 0;
+    const std::pair<u64, u16> *lp_alg = nullptr;
+    u32 lp_alg_n = 0;
+    const std::pair<i64, u32> *ab = nullptr;
+    u32 ab_n = 0;
+    bool rat_neg = false;
+    bool alg_neg = false;
+};
+
+inline RelationSpan span_of(const Relation &r)
+{
+    RelationSpan s;
+    s.rat_idx = r.rat_idx.data();
+    s.rat_pow = r.rat_pow.data();
+    s.rat_n = static_cast<u32>(r.rat_idx.size());
+    s.alg_idx = r.alg_idx.data();
+    s.alg_pow = r.alg_pow.data();
+    s.alg_n = static_cast<u32>(r.alg_idx.size());
+    s.lp_rat = r.lp_rat.data();
+    s.lp_rat_n = static_cast<u32>(r.lp_rat.size());
+    s.lp_alg = r.lp_alg.data();
+    s.lp_alg_n = static_cast<u32>(r.lp_alg.size());
+    s.ab = r.ab.data();
+    s.ab_n = static_cast<u32>(r.ab.size());
+    s.rat_neg = r.rat_neg;
+    s.alg_neg = r.alg_neg;
+    return s;
+}
+
+// Скопировать «вид» в полноценное соотношение (нужно для первого листа, когда
+// дальше идёт слияние с векторами результата).
+inline Relation relation_from_span(const RelationSpan &s)
+{
+    Relation r;
+    if (s.rat_n) {
+        r.rat_idx.assign(s.rat_idx, s.rat_idx + s.rat_n);
+        r.rat_pow.assign(s.rat_pow, s.rat_pow + s.rat_n);
+    }
+    if (s.alg_n) {
+        r.alg_idx.assign(s.alg_idx, s.alg_idx + s.alg_n);
+        r.alg_pow.assign(s.alg_pow, s.alg_pow + s.alg_n);
+    }
+    if (s.lp_rat_n)
+        r.lp_rat.assign(s.lp_rat, s.lp_rat + s.lp_rat_n);
+    if (s.lp_alg_n)
+        r.lp_alg.assign(s.lp_alg, s.lp_alg + s.lp_alg_n);
+    if (s.ab_n)
+        r.ab.assign(s.ab, s.ab + s.ab_n);
+    r.rat_neg = s.rat_neg;
+    r.alg_neg = s.alg_neg;
+    return r;
+}
+
+// Слияние показателей: указатели + длины (плоское хранение).
+inline void merge_pairs(const u32 *ia, const u16 *ea, size_t na,
+                        const u32 *ib, const u16 *eb, size_t nb,
                         std::vector<u32> &out_i, std::vector<u16> &out_e)
 {
     out_i.clear();
     out_e.clear();
+    out_i.reserve(na + nb);
+    out_e.reserve(na + nb);
     size_t i = 0, j = 0;
-    while (i < ia.size() && j < ib.size()) {
+    while (i < na && j < nb) {
         if (ia[i] < ib[j]) {
             out_i.push_back(ia[i]);
             out_e.push_back(ea[i]);
@@ -74,55 +142,78 @@ inline void merge_pairs(const std::vector<u32> &ia, const std::vector<u16> &ea,
             ++j;
         }
     }
-    while (i < ia.size()) {
+    while (i < na) {
         out_i.push_back(ia[i]);
         out_e.push_back(ea[i]);
         ++i;
     }
-    while (j < ib.size()) {
+    while (j < nb) {
         out_i.push_back(ib[j]);
         out_e.push_back(eb[j]);
         ++j;
     }
 }
 
+inline void merge_pairs(const std::vector<u32> &ia, const std::vector<u16> &ea,
+                        const std::vector<u32> &ib, const std::vector<u16> &eb,
+                        std::vector<u32> &out_i, std::vector<u16> &out_e)
+{
+    merge_pairs(ia.data(), ea.data(), ia.size(), ib.data(), eb.data(), ib.size(),
+                out_i, out_e);
+}
+
+// Слияние списков больших простых (ключ, степень): чётные степени исчезают.
+template <typename P>
+inline void merge_lp_pairs(const P *a, size_t na, const P *b, size_t nb,
+                           std::vector<P> &out)
+{
+    out.clear();
+    out.reserve(na + nb);
+    size_t i = 0, j = 0;
+    while (i < na && j < nb) {
+        if (a[i].first < b[j].first) {
+            out.push_back(a[i++]);
+        } else if (b[j].first < a[i].first) {
+            out.push_back(b[j++]);
+        } else {
+            const u32 e = static_cast<u32>(a[i].second) + b[j].second;
+            if (e != 0)
+                out.push_back({a[i].first, static_cast<u16>(e)});
+            ++i;
+            ++j;
+        }
+    }
+    while (i < na)
+        out.push_back(a[i++]);
+    while (j < nb)
+        out.push_back(b[j++]);
+}
+
+// Слияние: A — уже материализованное соотношение, B — «вид» из плоского пула.
+inline Relation merge_relations(const Relation &A, const RelationSpan &B)
+{
+    Relation R;
+    merge_pairs(A.rat_idx.data(), A.rat_pow.data(), A.rat_idx.size(),
+                B.rat_idx, B.rat_pow, B.rat_n, R.rat_idx, R.rat_pow);
+    merge_pairs(A.alg_idx.data(), A.alg_pow.data(), A.alg_idx.size(),
+                B.alg_idx, B.alg_pow, B.alg_n, R.alg_idx, R.alg_pow);
+    merge_lp_pairs(A.lp_rat.data(), A.lp_rat.size(), B.lp_rat, B.lp_rat_n, R.lp_rat);
+    merge_lp_pairs(A.lp_alg.data(), A.lp_alg.size(), B.lp_alg, B.lp_alg_n, R.lp_alg);
+
+    R.ab.reserve(A.ab.size() + B.ab_n);
+    R.ab.insert(R.ab.end(), A.ab.begin(), A.ab.end());
+    if (B.ab_n)
+        R.ab.insert(R.ab.end(), B.ab, B.ab + B.ab_n);
+    R.rat_neg = A.rat_neg ^ B.rat_neg;
+    R.alg_neg = A.alg_neg ^ B.alg_neg;
+    return R;
+}
+
 // Слияние двух строк фильтрации: складываем степени, большие простые с чётной
 // суммарной степенью исчезают.
 inline Relation merge_relations(const Relation &A, const Relation &B)
 {
-    Relation R;
-    merge_pairs(A.rat_idx, A.rat_pow, B.rat_idx, B.rat_pow, R.rat_idx, R.rat_pow);
-    merge_pairs(A.alg_idx, A.alg_pow, B.alg_idx, B.alg_pow, R.alg_idx, R.alg_pow);
-
-    auto merge_lp = [](const auto &a, const auto &b, auto &out) {
-        out.clear();
-        size_t i = 0, j = 0;
-        while (i < a.size() && j < b.size()) {
-            if (a[i].first < b[j].first) {
-                out.push_back(a[i++]);
-            } else if (b[j].first < a[i].first) {
-                out.push_back(b[j++]);
-            } else {
-                const u32 e = static_cast<u32>(a[i].second) + b[j].second;
-                if (e != 0)
-                    out.push_back({a[i].first, static_cast<u16>(e)});
-                ++i;
-                ++j;
-            }
-        }
-        while (i < a.size())
-            out.push_back(a[i++]);
-        while (j < b.size())
-            out.push_back(b[j++]);
-    };
-    merge_lp(A.lp_rat, B.lp_rat, R.lp_rat);
-    merge_lp(A.lp_alg, B.lp_alg, R.lp_alg);
-
-    R.ab = A.ab;
-    R.ab.insert(R.ab.end(), B.ab.begin(), B.ab.end());
-    R.rat_neg = A.rat_neg ^ B.rat_neg;
-    R.alg_neg = A.alg_neg ^ B.alg_neg;
-    return R;
+    return merge_relations(A, span_of(B));
 }
 
 } // namespace bignum::gnfs
