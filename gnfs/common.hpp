@@ -102,6 +102,15 @@ struct Mont64
         return r;
     }
 
+    // REDC без финального вычитания модуля (r < n + n*eps). Ускоряет горячий
+    // цикл Полларда-ро, но применимо только при n < 2^61: тогда результат
+    // остаётся < ~4n и не переполняет u64 при прибавлении c.
+    u64 redc_lazy(unsigned __int128 t) const
+    {
+        const u64 m = static_cast<u64>(t) * ninv;
+        return static_cast<u64>((t + static_cast<unsigned __int128>(m) * n) >> 64);
+    }
+
     u64 mul(u64 a, u64 b) const { return redc(static_cast<unsigned __int128>(a) * b); }
 
     // a -> a * 2^64 mod n
@@ -250,13 +259,31 @@ inline bool is_probable_prime2(u64 n)
     return false;
 }
 
-inline u64 brent_split64(u64 n)
+template <bool Lazy>
+inline u64 brent_split64_impl(u64 n)
 {
     if ((n & 1) == 0)
         return 2;
     if (n % 3 == 0)
         return 3;
     const Mont64 mo(n);
+    auto mul = [&](u64 a, u64 b) -> u64 {
+        if constexpr (Lazy)
+            return mo.redc_lazy(static_cast<unsigned __int128>(a) * b);
+        else
+            return mo.mul(a, b);
+    };
+    auto step = [&](u64 y, u64 c) -> u64 {
+        u64 v = mul(y, y);
+        if constexpr (Lazy) {
+            return v + c; // значения растут не выше ~4n (n < 2^61), u64 не течёт
+        } else {
+            v += c;
+            if (v >= n)
+                v -= n;
+            return v;
+        }
+    };
     static thread_local std::mt19937_64 rng(0x9e3779b97f4a7c15ULL);
     for (int attempt = 0; attempt < 8; ++attempt) {
         const u64 c = mo.to_mont((rng() % (n - 1)) + 1);
@@ -265,20 +292,15 @@ inline u64 brent_split64(u64 n)
         u64 g = 1, r = 1, q = 1, x = 0, ys = 0;
         while (g == 1) {
             x = y;
-            for (u64 i = 0; i < r; ++i) {
-                y = mo.mul(y, y) + c;
-                if (y >= n)
-                    y -= n;
-            }
+            for (u64 i = 0; i < r; ++i)
+                y = step(y, c);
             u64 k = 0;
             while (k < r && g == 1) {
                 ys = y;
                 const u64 lim = std::min(m, r - k);
                 for (u64 i = 0; i < lim; ++i) {
-                    y = mo.mul(y, y) + c;
-                    if (y >= n)
-                        y -= n;
-                    q = mo.mul(q, x > y ? x - y : y - x);
+                    y = step(y, c);
+                    q = mul(q, x > y ? x - y : y - x);
                 }
                 g = std::gcd(q, n);
                 k += m;
@@ -287,9 +309,7 @@ inline u64 brent_split64(u64 n)
         }
         if (g == n) {
             do {
-                ys = mo.mul(ys, ys) + c;
-                if (ys >= n)
-                    ys -= n;
+                ys = step(ys, c);
                 g = std::gcd(x > ys ? x - ys : ys - x, n);
             } while (g == 1);
         }
@@ -297,6 +317,15 @@ inline u64 brent_split64(u64 n)
             return g;
     }
     return 0;
+}
+
+inline u64 brent_split64(u64 n)
+{
+    // Ленивая редукция без финального cmov допустима, пока n < 2^61: при
+    // больших n используем обычный Montgomery с вычитанием.
+    if (n < (u64{1} << 61))
+        return brent_split64_impl<true>(n);
+    return brent_split64_impl<false>(n);
 }
 
 // Разложить r (гарантированно <= 2^64) на простые. Используется только для
@@ -770,7 +799,7 @@ struct PolyModel
 {
     int d = 5;
     T m;
-    std::vector<T> coeffs; // coeffs[i] * x^i, унитарный: coeffs[d] == 1
+    std::vector<T> coeffs; // coeffs[i] * x^i, coeffs[d] = c_d (обычно 1)
     // Действительные корни f (по возрастанию). Нужны для знаковых характеров:
     // квадрат в Z[alpha] обязан быть положительным при каждом действительном
     // вложении.
@@ -927,14 +956,11 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     double best_score = 1e300;
     const u32 dd = static_cast<u32>(std::max(1, d));
 
-    // Унитарные base-m полиномы. Большой перебор по m важен: alpha(f)
-    // определяется корнями по малым простым и на редких m уходит ниже -1.
-    // Неунитарные c_d (2,4,6,...) в решете работают и дают ещё более
-    // отрицательную alpha, но извлечение корня требует порядка Z[alpha]:
-    // a - b*alpha при неунитарном f не алгебраическое целое (Z[alpha] не
-    // порядок), и корень по идеалам не сходится. Поэтому по умолчанию они
-    // выключены; список можно задать через GNFS_POLY_LEADS (например "1:6").
-    std::vector<u64> leads = {1};
+    // Неунитарные c_d (2,4,6,...) дают более отрицательную alpha(f) за счёт
+    // проективных корней по p | c_d. Корень для них считается псевдоредукцией
+    // в дереве произведений (gnfs/sqrt.hpp), поэтому по скорости сравним с
+    // унитарным. Список можно переопределить через GNFS_POLY_LEADS.
+    std::vector<u64> leads = {1, 2, 4, 6};
     if (const char *e = std::getenv("GNFS_POLY_LEADS")) {
         leads.clear();
         const char *p = e;

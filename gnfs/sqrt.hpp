@@ -623,6 +623,85 @@ inline std::vector<RadixQ> poly_mul_radix_q(const std::vector<RadixQ> &A,
     return prod;
 }
 
+inline bool rq_is_zero(const RadixQ &a)
+{
+    for (u32 x : a)
+        if (x != 0)
+            return false;
+    return true;
+}
+
+inline RadixQ rq_pow_rq(RadixQ base, size_t e, u32 q, size_t K)
+{
+    RadixQ res(K, 0);
+    res[0] = 1 % q;
+    while (e > 0) {
+        if (e & 1u)
+            res = rq_mul(res, base, q, K);
+        e >>= 1;
+        if (e > 0)
+            base = rq_mul(base, base, q, K);
+    }
+    return res;
+}
+
+// Умножение полиномов A и B (степени < d) в кольце Z[x]/(f) по модулю q^K
+// для НЕМОНИЧЕСКОГО f = c_d*x^d + sum_{j<d} c_j*x^j БЕЗ деления на c_d.
+//
+// Вместо редукции a_i * f_monic (где f_monic содержит плотный обратный
+// c_d^{-1} mod q^K и каждый шаг растягивает коэффициенты до q^K) используется
+// псевдоредукция: P <- c_d*P - a_i*x^{i-d}*f. Старший член при этом
+// сокращается, а коэффициенты остаются малыми целыми (как при c_d == 1),
+// поэтому точность k_lvl растёт линейно с размером поддерева.
+//
+// Результат сравним с c_d^{steps_out} * A * B по модулю f (watch: не по
+// модулю f_monic, а по модулю исходного f). Если старший коэффициент на
+// очередном шаге равен нулю, шаг пропускается (лишнего множителя c_d нет).
+inline std::vector<RadixQ> poly_pseudo_mul_radix_q(const std::vector<RadixQ> &A,
+                                                   const std::vector<RadixQ> &B,
+                                                   const std::vector<RadixQ> &f_raw, u32 cd,
+                                                   u32 q, size_t k_lvl, size_t d,
+                                                   size_t &steps_out)
+{
+    steps_out = 0;
+    std::vector<RadixQ> prod(2 * d - 1, RadixQ(k_lvl, 0));
+    for (size_t i = 0; i < d; ++i) {
+        if (stop_requested())
+            break;
+        if (rq_is_zero(A[i]))
+            continue;
+        for (size_t j = 0; j < d; ++j) {
+            if (rq_is_zero(B[j]))
+                continue;
+            const RadixQ term = rq_mul(A[i], B[j], q, k_lvl);
+            prod[i + j] = rq_add(prod[i + j], term, q, k_lvl);
+        }
+    }
+    for (int i = static_cast<int>(2 * d - 2); i >= static_cast<int>(d); --i) {
+        if (stop_requested())
+            break;
+        const size_t ii = static_cast<size_t>(i);
+        if (rq_is_zero(prod[ii]))
+            continue;
+        // Сохраняем старший коэффициент ДО умножения на c_d.
+        RadixQ lead = prod[ii];
+        for (size_t t = 0; t <= ii; ++t)
+            prod[t] = rq_mul_scalar(prod[t], cd, q, k_lvl);
+        // Вычитаем lead * x^{i-d} * f(x); член j = d даёт c_d*lead в
+        // степени i, который сокращается ровно в ноль.
+        for (size_t j = 0; j < d; ++j) {
+            if (rq_is_zero(f_raw[j]))
+                continue;
+            const RadixQ sub = rq_mul(lead, f_raw[j], q, k_lvl);
+            prod[ii - d + j] = rq_sub(prod[ii - d + j], sub, q, k_lvl);
+        }
+        prod[ii] = RadixQ(k_lvl, 0);
+        ++steps_out;
+    }
+    prod.resize(d);
+    return prod;
+}
+
 inline size_t binomial_bits(i64 a, u32 b)
 {
     const u64 ua = static_cast<u64>(a < 0 ? -a : a);
@@ -995,24 +1074,36 @@ private:
 
         auto lift_root = [&](size_t K, std::vector<RadixQ> &f_out, std::vector<RadixQ> &prod_out,
                              std::vector<RadixQ> &sqrt_out) -> bool {
-            // Полином приведения должен быть МОНИЧЕСКИМ: poly_mul_radix_q
-            // убирает старший член вычитанием lead*f[j] (j < d), т.е.
-            // предполагает f[d] == 1. Для неунитарного f делим коэффициенты
-            // на c_d по модулю q^K. Производную при этом берём от исходного
-            // f (как и рациональная сторона X = f'(m)*...).
+            // Моническая версия f нужна для арифметики в кольце по модулю q^K
+            // (подъём Ньютона, умножение на f'^2). Само дерево произведений для
+            // неунитарного f считается псевдоредукцией по исходным коэффициентам
+            // f_raw — без плотного обратного c_d^{-1} mod q^K.
             const u32 lead_u32 = static_cast<u32>(m_coeffs[d].word(0));
+            const bool non_monic = (lead_u32 != 1 && lead_u32 != 0);
             RadixQ inv_lead;
-            if (lead_u32 != 1 && lead_u32 != 0)
+            if (non_monic)
                 inv_lead = rq_inv_scalar(lead_u32, q, K);
             f_out.assign(d + 1, RadixQ(K, 0));
             for (size_t i = 0; i <= d; ++i) {
                 RadixQ ci = rq_from_T(m_coeffs[i], q, K);
-                if (!inv_lead.empty())
+                if (non_monic)
                     ci = rq_mul(ci, inv_lead, q, K);
                 f_out[i] = std::move(ci);
             }
             f_out[d] = RadixQ(K, 0);
             f_out[d][0] = 1;
+
+            // Исходные (немонические) коэффициенты f при c_d > 1. Их немного:
+            // каждый коэффициент мал (несколько цифр по основанию q).
+            std::vector<RadixQ> f_raw;
+            if (non_monic) {
+                const size_t q_digit_bits =
+                    std::max<size_t>(1, static_cast<size_t>(std::bit_width(q - 1)));
+                const size_t f_digits = (m_coeff_bits + q_digit_bits - 1) / q_digit_bits + 3;
+                f_raw.resize(d);
+                for (size_t j = 0; j < d; ++j)
+                    f_raw[j] = rq_from_T(m_coeffs[j], q, f_digits);
+            }
 
             std::vector<RadixQ> f_deriv_rq(d, RadixQ(K, 0));
             for (size_t i = 1; i <= d; ++i) {
@@ -1024,7 +1115,8 @@ private:
                 return false;
             auto f_deriv_sq_rq = poly_mul_radix_q(f_deriv_rq, f_deriv_rq, f_out, q, K, d);
 
-            prod_out = build_product_tree(pairs, f_out, q, K, lead_u32 != 1);
+            size_t pseudo_exp = 0;
+            prod_out = build_product_tree(pairs, f_out, f_raw, q, K, non_monic, pseudo_exp);
             if (stop_requested())
                 return false;
             for (auto &coeff : prod_out)
@@ -1037,15 +1129,26 @@ private:
                 for (size_t i = 0; i < d; ++i)
                     prod_out[i] = rq_sub(zero_rq, prod_out[i], q, K);
             }
-            // Неунитарный f: домножаем ПОДкоренное на c_d^{2L}, чтобы корень
-            // c_d^L * gamma стал целым (см. lc_scale_exp). Рациональная
-            // сторона X домножается на ту же c_d^L в rational_x, поэтому
-            // сравнение X и Y остаётся корректным.
-            if (lead_u32 != 1 && lead_u32 != 0) {
+            // Неунитарный f: дерево дало c_d^{pseudo_exp} * prod(...), поэтому
+            // до c_d^{2L} (см. lc_scale_exp) домножаем на c_d^{2L-pseudo_exp}
+            // или на c_d^{-(pseudo_exp-2L)} mod q^K.
+            if (non_monic) {
                 const size_t lexp = lc_scale_exp(pairs.size(), static_cast<size_t>(d));
-                const RadixQ scale = rq_pow_scalar(lead_u32, 2 * lexp, q, K);
-                for (size_t i = 0; i < d; ++i)
-                    prod_out[i] = rq_mul(prod_out[i], scale, q, K);
+                const size_t two_l = 2 * lexp;
+                RadixQ scale;
+                if (two_l >= pseudo_exp) {
+                    const size_t e = two_l - pseudo_exp;
+                    if (e > 0)
+                        scale = rq_pow_scalar(lead_u32, e, q, K);
+                } else {
+                    const size_t e = pseudo_exp - two_l;
+                    RadixQ inv = rq_inv_scalar(lead_u32, q, K);
+                    scale = rq_pow_rq(std::move(inv), e, q, K);
+                }
+                if (!scale.empty()) {
+                    for (size_t i = 0; i < d; ++i)
+                        prod_out[i] = rq_mul(prod_out[i], scale, q, K);
+                }
             }
 
             // Подъём Гензеля инкрементальным шагом Ньютона. S известно по
@@ -1219,10 +1322,15 @@ private:
     }
 
     std::vector<RadixQ> build_product_tree(const std::vector<std::pair<i64, u32>> &pairs,
-                                           const std::vector<RadixQ> &f_rq, u32 q, size_t K,
-                                           bool non_monic) const
+                                           const std::vector<RadixQ> &f_rq,
+                                           const std::vector<RadixQ> &f_raw, u32 q, size_t K,
+                                           bool non_monic, size_t &pseudo_exp_out) const
     {
         const size_t d = static_cast<size_t>(m_d);
+        const u32 cd = non_monic
+                           ? static_cast<u32>(m_coeffs[static_cast<size_t>(m_d)].word(0))
+                           : 1u;
+        pseudo_exp_out = 0;
         const size_t q_bits = static_cast<size_t>(32 - std::countl_zero(q));
         const size_t reduce_extra =
             (d > 1 ? d - 1 : 1) * m_coeff_bits + 2 * static_cast<size_t>(std::bit_width(d)) + 2;
@@ -1238,9 +1346,7 @@ private:
         };
         // «Усажен» ли узел: у каждого коэффициента не меньше двух старших цифр
         // равны знаковому расширению. Только тогда rq_extend_sign перенесёт
-        // узел на большую точность без искажения. Эвристическая оценка bits
-        // для неунитарного f (коэффициенты приведения c_j/c_d имеют полную
-        // длину q^K) может сильно занижать рост, поэтому проверяем факт.
+        // узел на большую точность без искажения.
         auto fits = [&](const std::vector<RadixQ> &node, size_t k) {
             for (const auto &c : node) {
                 const u32 fill = (c[k - 1] > q / 2) ? (q - 1) : 0;
@@ -1267,8 +1373,10 @@ private:
 
         std::vector<std::vector<RadixQ>> level;
         std::vector<u64> node_bits;
+        std::vector<size_t> node_exp; // накопленная степень c_d (только non_monic)
         level.reserve(pairs.size());
         node_bits.reserve(pairs.size());
+        node_exp.reserve(pairs.size());
         for (const auto &ab : pairs) {
             const u64 bits = binomial_bits(ab.first, ab.second);
             const size_t k_leaf = digits_for_bits(bits);
@@ -1277,46 +1385,59 @@ private:
             lin[1] = rq_from_signed(-static_cast<i64>(ab.second), q, k_leaf);
             level.push_back(std::move(lin));
             node_bits.push_back(bits);
+            node_exp.push_back(0);
         }
         while (level.size() > 1) {
             if (stop_requested())
                 return std::vector<RadixQ>(d, RadixQ(1, 0)); // не используется
             std::vector<std::vector<RadixQ>> next_level;
             std::vector<u64> next_bits;
+            std::vector<size_t> next_exp;
             next_level.reserve((level.size() + 1) / 2);
             next_bits.reserve((level.size() + 1) / 2);
+            next_exp.reserve((level.size() + 1) / 2);
             for (size_t i = 0; i + 1 < level.size(); i += 2) {
                 const u64 bits = node_bits[i] + node_bits[i + 1] + reduce_extra;
-                // Для неунитарного f коэффициенты приведения c_j/c_d mod q^K
-                // имеют полную длину, поэтому эвристика «биты детей плюс
-                // малое» занижает рост в разы, и подбор точности удвоением
-                // обходится в 1+4+16... раз дороже. В этом случае сразу берём
-                // максимальную точность (один проход вместо серии).
-                size_t k_lvl = non_monic ? K : digits_for_bits(bits);
+                // При псевдоредукции коэффициенты остаются малыми целыми:
+                // точность растёт линейно, как у унитарного f. Эвристика bits
+                // может чуть занижать рост, поэтому оставлен цикл удвоения с
+                // проверкой фактического «усаживания».
+                size_t k_lvl = digits_for_bits(bits);
                 std::vector<RadixQ> node;
+                size_t e_out = 0;
                 for (;;) {
                     auto lhs = extend_node(level[i], k_lvl);
                     auto rhs = extend_node(level[i + 1], k_lvl);
-                    node = poly_mul_radix_q(lhs, rhs, f_rq, q, k_lvl, d);
+                    if (non_monic) {
+                        size_t steps = 0;
+                        node = poly_pseudo_mul_radix_q(lhs, rhs, f_raw, cd, q, k_lvl, d, steps);
+                        e_out = node_exp[i] + node_exp[i + 1] + steps;
+                    } else {
+                        node = poly_mul_radix_q(lhs, rhs, f_rq, q, k_lvl, d);
+                    }
                     if (k_lvl >= K || fits(node, k_lvl))
                         break;
                     k_lvl = std::min(K, k_lvl * 2);
                 }
                 next_bits.push_back(node_bit_size(node, k_lvl) + reduce_extra);
+                next_exp.push_back(e_out);
                 next_level.push_back(std::move(node));
             }
             if (level.size() & 1) {
                 next_level.push_back(std::move(level.back()));
                 next_bits.push_back(node_bits.back());
+                next_exp.push_back(node_exp.back());
             }
             level = std::move(next_level);
             node_bits = std::move(next_bits);
+            node_exp = std::move(next_exp);
         }
         if (level.empty()) {
             std::vector<RadixQ> one(d, RadixQ(1, 0));
             one[0][0] = 1;
             return one;
         }
+        pseudo_exp_out = node_exp[0];
         return level[0];
     }
 
