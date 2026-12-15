@@ -707,19 +707,17 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_rat = 1u << 24;
         p.lp_alg = 1u << 24;
         p.sieve_A = 1u << 16;
-    } else if (bits <= 260) {
-        p.d = 5;
-        p.bound_rat = 1u << 18;
-        p.bound_alg = 1u << 19;
-        p.lp_rat = 1u << 29;
-        p.lp_alg = 1u << 29;
-        p.sieve_A = 1u << 13;
     } else if (bits <= 330) {
+        // 220..330 бит: special-q с областью 2^21 — основной источник строк
+        // (включается автоматически выше 210 бит, см. gnfs/driver.hpp).
+        // Замер на 250 битах показал, что ALP=RLP=1 (4 больших простых в
+        // соотношении) фильтр не склеивает (0.6% полных), поэтому остаток
+        // после q должен быть гладким: lp 2^26, ALP=RLP=0 (см. README, этап 6).
         p.d = 5;
         p.bound_rat = 1u << 19;
         p.bound_alg = 1u << 20;
-        p.lp_rat = 1u << 30;
-        p.lp_alg = 1u << 30;
+        p.lp_rat = 1u << 26;
+        p.lp_alg = 1u << 26;
         p.sieve_A = 1u << 14;
     } else if (bits <= 380) {
         p.d = 5;
