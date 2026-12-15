@@ -52,8 +52,9 @@ inline std::vector<unsigned> primes(unsigned n) {
         if (is_prime_vec[p]) {
             ps.push_back(p);
             if (1ULL * p * p <= n) {
-                for (unsigned i = p * p; i <= n; i += 2 * p) {
-                    is_prime_vec[i] = 0;
+                for (uint64_t i = static_cast<uint64_t>(p) * p; i <= n;
+                     i += 2ULL * static_cast<uint64_t>(p)) {
+                    is_prime_vec[static_cast<size_t>(i)] = 0;
                 }
             }
         }
