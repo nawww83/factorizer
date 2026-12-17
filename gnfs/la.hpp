@@ -275,6 +275,7 @@ class Gf2Solver
 {
 public:
     std::function<void(const std::string &)> status_cb;
+    std::function<void(double, const std::string &)> progress_cb;
 
     // rows: для каждой строки — отсортированный список столбцов с единицей.
     LaResult solve(std::vector<std::vector<u32>> rows, u32 ncols_in, size_t max_deps)
@@ -365,6 +366,9 @@ public:
         for (size_t ord = 0; ord < core.size(); ++ord) {
             if ((ord & 0x7) == 0 && stop_requested())
                 break;
+            if (progress_cb && (ord & 0x3FF) == 0 && !core.empty())
+                progress_cb(static_cast<double>(ord) / static_cast<double>(core.size()),
+                            "исключение Гаусса");
             if (status_cb && (ord & 0x3FFF) == 0 && ord > 0) {
                 const double secs =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

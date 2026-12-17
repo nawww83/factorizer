@@ -21,7 +21,8 @@
 //   relation.hpp          FactorExp / RawRelation / FullRelation, слияние
 //   worker_pool.hpp       SieveStats, BatchResult, постоянный пул потоков
 //   large_prime_graph.hpp граф циклов 2LP на остовном лесу
-//   gauss.hpp             разреженный гаусс над GF(2)
+//   la.hpp                линейная алгебра GF(2): блочный Ланцош + плотный фолбэк
+//   gauss.hpp             накопление матрицы GF(2) и проверка готовности
 //   config.hpp            SIQSConfig — параметры одного запуска
 //   poly_batch.hpp        update_roots + сито одного A-полинома
 //   driver.hpp            автоподбор параметров, run_siqs, factor<T>
@@ -31,6 +32,7 @@
 #include "siqs/relation.hpp"
 #include "siqs/worker_pool.hpp"
 #include "siqs/large_prime_graph.hpp"
+#include "siqs/la.hpp"
 #include "siqs/gauss.hpp"
 #include "siqs/config.hpp"
 #include "siqs/poly_batch.hpp"

@@ -284,7 +284,7 @@ inline std::optional<Big> run_siqs(const Big &M, u32 prime_bound, int block_bits
     std::atomic<u64> raw_found{0};
     SieveStats total_stats;
     double t_lp_merge = 0.0;   // серийная обработка сырых соотношений
-    double t_gauss_total = 0.0; // все попытки исключения
+    double t_la_total = 0.0; // все попытки решения СЛАУ
     double t_batch_wall = 0.0;  // чистое время батчей (ожидание самого медленного)
 
     while (true)
@@ -350,7 +350,7 @@ inline std::optional<Big> run_siqs(const Big &M, u32 prime_bound, int block_bits
              + sec(total_stats.t_prep) + " с, сито " + sec(total_stats.t_sieve)
              + " с, скан " + sec(total_stats.t_scan) + " с, разложение "
              + sec(total_stats.t_factor) + " с, LP " + sec(t_lp_merge)
-             + " с, Гаусс " + sec(t_gauss_total) + " с, батчи " + sec(t_batch_wall) + " с");
+             + " с, СЛАУ " + sec(t_la_total) + " с, батчи " + sec(t_batch_wall) + " с");
 
         // Полоса сбора соотношений: 5%..85% по доле от ориентира. Если матрица
         // ещё не готова, полоса просто упирается в верхнюю границу — дальнейшие
@@ -362,9 +362,9 @@ inline std::optional<Big> run_siqs(const Big &M, u32 prime_bound, int block_bits
             continue;
 
         report(0.86, "решение матрицы GF(2)");
-        const auto tg0 = std::chrono::steady_clock::now();
-        const auto deps = gauss.solve_pruned_matrix();
-        t_gauss_total += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+        const auto tla0 = std::chrono::steady_clock::now();
+        const auto deps = gauss.solve_matrix(cfg.num_primes, threads);
+        t_la_total += std::chrono::duration<double>(std::chrono::steady_clock::now() - tla0).count();
         for (const auto &dep : deps)
         {
             if (stop_requested())
@@ -400,9 +400,9 @@ inline std::optional<Big> run_siqs(const Big &M, u32 prime_bound, int block_bits
                 {
                     const auto t1 = std::chrono::steady_clock::now();
                     const double total_s = std::chrono::duration<double>(t1 - t0).count();
-                    const double gauss_s = t_gauss_total;
-                    notify("SIQS: успех за " + std::to_string(total_s) + " с (Гаусс: "
-                         + std::to_string(gauss_s) + " с, LP: "
+                    const double la_s = t_la_total;
+                    notify("SIQS: успех за " + std::to_string(total_s) + " с (СЛАУ: "
+                         + std::to_string(la_s) + " с, LP: "
                          + std::to_string(t_lp_merge) + " с), полиномов: "
                          + std::to_string(total_polys) + ", делитель: " + g.toString());
                     report(1.0, "делитель найден");

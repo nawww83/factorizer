@@ -16,6 +16,8 @@
 #if defined(_WIN32)
 #  include <windows.h>
 #  include <psapi.h>
+#elif defined(__linux__)
+#  include <sys/resource.h>
 #endif
 
 namespace {
@@ -27,6 +29,10 @@ double peak_working_set_mb()
     PROCESS_MEMORY_COUNTERS pmc{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
         return static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
+#elif defined(__linux__)
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0)
+        return static_cast<double>(ru.ru_maxrss) / 1024.0;
 #endif
     return 0.0;
 }

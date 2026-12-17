@@ -29,6 +29,7 @@ qt_add_executable(appfactorizer
     siqs/relation.hpp
     siqs/worker_pool.hpp
     siqs/large_prime_graph.hpp
+    siqs/la.hpp
     siqs/gauss.hpp
     siqs/config.hpp
     siqs/poly_batch.hpp
@@ -40,6 +41,7 @@ qt_add_executable(appfactorizer
     gnfs/sieve.hpp
     gnfs/filter.hpp
     gnfs/la.hpp
+    gnfs/lanczos.hpp
     gnfs/sqrt.hpp
     gnfs/driver.hpp
     cpu_topology.hpp
@@ -58,6 +60,7 @@ qt_add_qml_module(appfactorizer
         siqs/relation.hpp
         siqs/worker_pool.hpp
         siqs/large_prime_graph.hpp
+        siqs/la.hpp
         siqs/gauss.hpp
         siqs/config.hpp
         siqs/poly_batch.hpp
