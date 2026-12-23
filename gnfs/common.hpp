@@ -1096,7 +1096,18 @@ inline void consider_poly_candidate(const T &m, std::vector<T> &&coeffs,
     if (forced_skew > 0.0)
         skew = forced_skew;
     const double bits = sample_norm_bits(coeffs, skew, sample_scale, neg);
-    const double score = bits + alpha / std::numbers::ln2;
+    // Учитываем и рациональную сторону |a - b*m|: при фиксированной площади
+    // области типичное b ~ 2^sample_scale/sqrt(skew), поэтому её вклад в
+    // логарифм нормы равен log2(m) - 0.5*log2(skew). Без этого LLL-полиномы
+    // с большим m проигрывали бы только по алгебраической норме, хотя
+    // рациональная сторона у них хуже.
+    const double log2m = std::log2(to_long_double_u(m));
+    const double rat_bits = log2m - 0.5 * std::log2(std::max(1.0, skew));
+    // Рациональная сторона чувствительнее к росту нормы: при специальном
+    // решете алгебраическая норма уже содержит q, а гладкость |a-bm|
+    // определяет долю принятых соотношений. Вес 1.5 подобран по замерам
+    // выхода на 256-битной контрольной выборке.
+    const double score = bits + alpha / std::numbers::ln2 + 1.5 * rat_bits;
     if (score < best_score) {
         best_score = score;
         best.d = d;
@@ -1187,6 +1198,465 @@ inline bool translate_poly(const std::vector<T> &coeffs, const std::vector<bool>
     return true;
 }
 
+// --- LLL для Stage 1 Клейнжунга -------------------------------------------
+// Ищем короткие векторы решётки многочленов f(x)=sum a_i x^i, для которых
+// f(m) == 0 (mod N). Базис: (N,0,...,0) и (-m^i mod N, 0,...,S^i,...,0).
+// Веса S^i задают перекос: при большом S коэффициенты при старших степенях
+// получаются малыми, а при младших — большими. Для точности Грама—Шмидта
+// используется 512-битная мантисса (long double для 256-битных N не хватает:
+// при ортогонализации теряется ~130 бит), а целочисленные обновления векторов
+// выполняются точно через UInt<2048>.
+namespace kl {
+
+template <uint32_t Bits>
+struct SBig
+{
+    ::bignum::UInt<Bits> mag;
+    bool neg = false;
+    SBig() = default;
+    explicit SBig(u64 v) : mag(v) {}
+    static SBig from_u(const ::bignum::UInt<Bits> &v)
+    {
+        SBig r;
+        r.mag = v;
+        return r;
+    }
+    bool is_zero() const { return mag.is_zero(); }
+    uint32_t bit_width() const { return mag.bit_width(); }
+    friend SBig add_signed(const SBig &a, const SBig &b, bool sub)
+    {
+        if (b.is_zero())
+            return a;
+        const bool bneg = sub ? !b.neg : b.neg;
+        if (a.is_zero()) {
+            SBig r = b;
+            r.neg = bneg;
+            return r;
+        }
+        if (a.neg == bneg) {
+            SBig r;
+            r.mag = a.mag + b.mag;
+            r.neg = a.neg;
+            return r;
+        }
+        if (a.mag >= b.mag) {
+            SBig r;
+            r.mag = a.mag - b.mag;
+            r.neg = a.neg;
+            if (r.is_zero())
+                r.neg = false;
+            return r;
+        }
+        SBig r;
+        r.mag = b.mag - a.mag;
+        r.neg = bneg;
+        if (r.is_zero())
+            r.neg = false;
+        return r;
+    }
+    friend SBig operator+(const SBig &a, const SBig &b) { return add_signed(a, b, false); }
+    friend SBig operator-(const SBig &a, const SBig &b) { return add_signed(a, b, true); }
+    friend SBig operator*(const SBig &a, const SBig &b)
+    {
+        SBig r;
+        if (a.is_zero() || b.is_zero())
+            return r;
+        r.mag = a.mag * b.mag;
+        r.neg = a.neg ^ b.neg;
+        return r;
+    }
+    SBig &operator-=(const SBig &o)
+    {
+        *this = *this - o;
+        return *this;
+    }
+};
+
+struct BF
+{
+    static constexpr uint32_t MANT = 512;
+    ::bignum::UInt<MANT> mant;
+    bool neg = false;
+    bool zero = true;
+    int exp = 0;
+    BF() = default;
+    static BF from_u64(u64 v)
+    {
+        BF r;
+        if (v == 0)
+            return r;
+        const uint32_t bw = 64u - static_cast<uint32_t>(__builtin_clzll(v));
+        r.mant = ::bignum::UInt<MANT>(v) << (MANT - bw);
+        r.exp = static_cast<int>(bw);
+        r.zero = false;
+        return r;
+    }
+    template <uint32_t Bits>
+    static BF from_big(const SBig<Bits> &x)
+    {
+        BF r;
+        if (x.is_zero())
+            return r;
+        r.neg = x.neg;
+        r.zero = false;
+        const uint32_t bw = x.mag.bit_width();
+        if (bw <= MANT) {
+            r.mant = ::bignum::UInt<MANT>(x.mag) << (MANT - bw);
+        } else {
+            auto sh = x.mag;
+            sh.shr(bw - MANT);
+            r.mant = sh.template truncate<MANT>();
+        }
+        r.exp = static_cast<int>(bw);
+        return r;
+    }
+    static BF norm_wide(bool neg, const ::bignum::UInt<MANT * 2> &v, int exp_base)
+    {
+        BF r;
+        if (v.is_zero())
+            return r;
+        r.neg = neg;
+        r.zero = false;
+        const uint32_t bw = v.bit_width();
+        if (bw > MANT) {
+            auto t = v;
+            t.shr(bw - MANT);
+            r.mant = t.template truncate<MANT>();
+        } else {
+            r.mant = ::bignum::UInt<MANT>(v) << (MANT - bw);
+        }
+        r.exp = exp_base + static_cast<int>(bw);
+        return r;
+    }
+    static BF mul(const BF &a, const BF &b)
+    {
+        if (a.zero || b.zero)
+            return BF();
+        const auto w = ::bignum::UInt<MANT>::mult_ext(a.mant, b.mant);
+        return norm_wide(a.neg ^ b.neg, w, a.exp + b.exp - 2 * static_cast<int>(MANT));
+    }
+    static BF div(const BF &a, const BF &b)
+    {
+        if (a.zero || b.zero)
+            return BF();
+        ::bignum::UInt<MANT * 2> num = ::bignum::UInt<MANT * 2>(a.mant);
+        num.shl(MANT);
+        ::bignum::UInt<MANT * 2> den(b.mant);
+        const auto q = ::bignum::UInt<MANT * 2>::divide(num, den, nullptr);
+        return norm_wide(a.neg ^ b.neg, q, a.exp - b.exp - static_cast<int>(MANT));
+    }
+    static int cmp_abs(const BF &a, const BF &b)
+    {
+        if (a.zero && b.zero)
+            return 0;
+        if (a.zero)
+            return -1;
+        if (b.zero)
+            return 1;
+        if (a.exp != b.exp)
+            return a.exp < b.exp ? -1 : 1;
+        if (a.mant == b.mant)
+            return 0;
+        return a.mant < b.mant ? -1 : 1;
+    }
+    static BF add(const BF &a, const BF &b)
+    {
+        if (a.zero)
+            return b;
+        if (b.zero)
+            return a;
+        if (a.neg == b.neg) {
+            const BF *big = &a, *sm = &b;
+            if (cmp_abs(a, b) < 0)
+                std::swap(big, sm);
+            const int diff = big->exp - sm->exp;
+            if (diff >= static_cast<int>(MANT))
+                return *big;
+            auto v = ::bignum::UInt<MANT * 2>(big->mant);
+            auto smm = sm->mant;
+            if (diff > 0)
+                smm.shr(static_cast<uint32_t>(diff));
+            v.add(::bignum::UInt<MANT * 2>(smm));
+            return norm_wide(big->neg, v, big->exp - static_cast<int>(MANT));
+        }
+        const int c = cmp_abs(a, b);
+        if (c == 0)
+            return BF();
+        const BF *big = &a, *sm = &b;
+        if (c < 0)
+            std::swap(big, sm);
+        const int diff = big->exp - sm->exp;
+        if (diff >= static_cast<int>(MANT))
+            return *big;
+        auto v = ::bignum::UInt<MANT * 2>(big->mant);
+        auto smm = sm->mant;
+        if (diff > 0)
+            smm.shr(static_cast<uint32_t>(diff));
+        v.sub(::bignum::UInt<MANT * 2>(smm));
+        return norm_wide(big->neg, v, big->exp - static_cast<int>(MANT));
+    }
+    static BF sub(const BF &a, const BF &b)
+    {
+        BF nb = b;
+        if (!nb.zero)
+            nb.neg = !nb.neg;
+        return add(a, nb);
+    }
+    friend BF operator+(const BF &a, const BF &b) { return add(a, b); }
+    friend BF operator-(const BF &a, const BF &b) { return sub(a, b); }
+    friend BF operator*(const BF &a, const BF &b) { return mul(a, b); }
+    friend BF operator/(const BF &a, const BF &b) { return div(a, b); }
+    bool abs_greater_half() const
+    {
+        if (zero)
+            return false;
+        if (exp > 0)
+            return true;
+        if (exp < 0)
+            return false;
+        const auto half = ::bignum::UInt<MANT>(1) << (MANT - 1);
+        return mant > half;
+    }
+    template <uint32_t Bits>
+    SBig<Bits> to_round_big() const
+    {
+        SBig<Bits> r;
+        if (zero)
+            return r;
+        const int e = exp;
+        if (e <= 0) {
+            if (e == 0) {
+                r.mag = ::bignum::UInt<Bits>(1);
+                r.neg = neg;
+            }
+            return r;
+        }
+        if (e >= static_cast<int>(MANT)) {
+            auto v = ::bignum::UInt<Bits>(mant);
+            v.shl(static_cast<uint32_t>(e - MANT));
+            r.mag = v;
+            r.neg = neg;
+            return r;
+        }
+        const uint32_t sh = static_cast<uint32_t>(MANT - e);
+        auto part = mant;
+        part.shr(sh);
+        const bool up = sh >= 1 && mant.get_bit(sh - 1);
+        if (up)
+            part.inc();
+        r.mag = ::bignum::UInt<Bits>(part);
+        r.neg = neg;
+        if (r.mag.is_zero())
+            r.neg = false;
+        return r;
+    }
+};
+
+template <uint32_t VBits = 2048>
+inline std::vector<std::vector<SBig<VBits>>>
+lll_reduce(std::vector<std::vector<SBig<VBits>>> B, bool &stopped)
+{
+    const int n = static_cast<int>(B.size());
+    const int m = static_cast<int>(B[0].size());
+    const BF delta = BF::from_u64(3) / BF::from_u64(4);
+    std::vector<std::vector<BF>> bstar(static_cast<size_t>(n),
+                                       std::vector<BF>(static_cast<size_t>(m)));
+    std::vector<std::vector<BF>> mu(static_cast<size_t>(n),
+                                    std::vector<BF>(static_cast<size_t>(n)));
+    std::vector<BF> norm(static_cast<size_t>(n));
+    auto gs = [&]() {
+        for (int i = 0; i < n; ++i) {
+            std::vector<BF> v(static_cast<size_t>(m));
+            for (int k = 0; k < m; ++k)
+                v[static_cast<size_t>(k)] = BF::from_big(B[static_cast<size_t>(i)][static_cast<size_t>(k)]);
+            for (int j = 0; j < i; ++j) {
+                BF num;
+                for (int k = 0; k < m; ++k)
+                    num = num
+                          + BF::mul(BF::from_big(B[static_cast<size_t>(i)][static_cast<size_t>(k)]),
+                                    bstar[static_cast<size_t>(j)][static_cast<size_t>(k)]);
+                mu[static_cast<size_t>(i)][static_cast<size_t>(j)] =
+                    BF::div(num, norm[static_cast<size_t>(j)]);
+                for (int k = 0; k < m; ++k)
+                    v[static_cast<size_t>(k)] =
+                        v[static_cast<size_t>(k)]
+                        - BF::mul(mu[static_cast<size_t>(i)][static_cast<size_t>(j)],
+                                  bstar[static_cast<size_t>(j)][static_cast<size_t>(k)]);
+            }
+            bstar[static_cast<size_t>(i)] = std::move(v);
+            BF nv;
+            for (int k = 0; k < m; ++k)
+                nv = nv
+                     + BF::mul(bstar[static_cast<size_t>(i)][static_cast<size_t>(k)],
+                               bstar[static_cast<size_t>(i)][static_cast<size_t>(k)]);
+            norm[static_cast<size_t>(i)] = nv;
+        }
+    };
+    gs();
+    int k = 1;
+    int it = 0;
+    while (k < n && it < 2000) {
+        if ((++it & 0x3F) == 0 && ::bignum::gnfs::stop_requested()) {
+            stopped = true;
+            break;
+        }
+        for (int j = k - 1; j >= 0; --j) {
+            const BF &muj = mu[static_cast<size_t>(k)][static_cast<size_t>(j)];
+            if (muj.abs_greater_half()) {
+                const SBig<VBits> q = muj.to_round_big<VBits>();
+                if (!q.is_zero()) {
+                    for (int t = 0; t < m; ++t)
+                        B[static_cast<size_t>(k)][static_cast<size_t>(t)] =
+                            B[static_cast<size_t>(k)][static_cast<size_t>(t)]
+                            - q * B[static_cast<size_t>(j)][static_cast<size_t>(t)];
+                    gs();
+                }
+            }
+        }
+        const BF mu2 = BF::mul(mu[static_cast<size_t>(k)][static_cast<size_t>(k - 1)],
+                               mu[static_cast<size_t>(k)][static_cast<size_t>(k - 1)]);
+        const BF rhs = BF::mul(delta - mu2, norm[static_cast<size_t>(k - 1)]);
+        if (BF::cmp_abs(norm[static_cast<size_t>(k)], rhs) >= 0) {
+            ++k;
+        } else {
+            std::swap(B[static_cast<size_t>(k)], B[static_cast<size_t>(k - 1)]);
+            gs();
+            k = std::max(k - 1, 1);
+        }
+    }
+    return B;
+}
+
+} // namespace kl
+
+// Stage 1 Клейнжунга: перебор m и весов S, LLL в решётке f(m) == 0 (mod N).
+// Получаются знаковые полиномы с c_d <= 2^32 и заметным перекосом (обычно
+// skew 5..25), которые оцениваются той же метрикой, что и base-m кандидаты.
+template <typename T>
+inline void search_kleinjung_lattice(const T &n, int d, u32 sample_scale,
+                                     const std::vector<u64> &leads, double forced_skew,
+                                     PolyModel<T> &best, double &best_score, bool &found)
+{
+    if (d < 2 || d > 7)
+        return;
+    using U2048 = ::bignum::UInt<2048>;
+    using SB = kl::SBig<2048>;
+    const T nmax = n;
+    const U2048 nbig(nmax);
+    const T root = integer_root(n, static_cast<u32>(d));
+    std::vector<T> ms;
+    // m около корня (N/lead)^{1/d} для гладких lead: именно там base-m
+    // разложение N даёт короткий вектор решётки, который LLL доводит до
+    // знакового полинома с перекосом.
+    for (u64 lead : leads) {
+        if (lead == 0)
+            continue;
+        T m = integer_root(::bignum::ops::div_q(n, T(lead)), static_cast<u32>(d));
+        if (m > T(2))
+            ms.push_back(m);
+    }
+    // Плюс более грубые масштабы около N^{1/d}.
+    for (int k = 1; k <= 6; ++k) {
+        T m = root;
+        m.shr(static_cast<uint32_t>(k));
+        if (m > T(2))
+            ms.push_back(m);
+    }
+    for (u32 div : {3u, 5u}) {
+        T m = ::bignum::ops::div_q(root, T(div));
+        if (m > T(2))
+            ms.push_back(m);
+    }
+    std::sort(ms.begin(), ms.end());
+    ms.erase(std::unique(ms.begin(), ms.end()), ms.end());
+    if (ms.size() > 28)
+        ms.resize(28);
+
+    const u64 Svals[] = {4, 8, 12, 16, 24, 32, 48, 64};
+    const int cols = d + 1;
+    for (const T &m : ms) {
+        if (stop_requested())
+            return;
+        for (u64 S : Svals) {
+            if (stop_requested())
+                return;
+            std::vector<std::vector<SB>> B(static_cast<size_t>(cols),
+                                           std::vector<SB>(static_cast<size_t>(cols)));
+            B[0][0] = SB::from_u(nbig);
+            T mp(1);
+            for (int i = 1; i <= d; ++i) {
+                ::bignum::ops::mult_mod(mp, m, n);
+                U2048 mod(mp);
+                U2048 neg = mod.is_zero() ? U2048(0) : (nbig - mod);
+                B[static_cast<size_t>(i)][0] = SB::from_u(neg);
+                u64 w = 1;
+                for (int j = 0; j < i; ++j)
+                    w *= S;
+                B[static_cast<size_t>(i)][static_cast<size_t>(i)] = SB(u64(w));
+            }
+            bool stopped = false;
+            auto R = kl::lll_reduce(std::move(B), stopped);
+            if (stopped)
+                return;
+            for (const auto &vec : R) {
+                if (vec[static_cast<size_t>(d)].is_zero())
+                    continue;
+                const bool flip = vec[static_cast<size_t>(d)].neg;
+                std::vector<T> coeffs(static_cast<size_t>(cols));
+                std::vector<bool> neg(static_cast<size_t>(cols), false);
+                bool ok = true;
+                for (int j = 0; j < cols; ++j) {
+                    auto v = vec[static_cast<size_t>(j)].mag;
+                    bool vneg = vec[static_cast<size_t>(j)].neg;
+                    if (j >= 1) {
+                        u64 w = 1;
+                        for (int t = 0; t < j; ++t)
+                            w *= S;
+                        if (v.mod_u64(w) != 0) {
+                            ok = false;
+                            break;
+                        }
+                        v = ::bignum::ops::div_q(v, U2048(w));
+                    }
+                    if (v.bit_width() > T::BITS) {
+                        ok = false;
+                        break;
+                    }
+                    if (j == d && v.bit_width() > 32) {
+                        ok = false;
+                        break;
+                    }
+                    coeffs[static_cast<size_t>(j)] = T(v);
+                    neg[static_cast<size_t>(j)] = vneg ^ flip;
+                }
+                if (!ok || coeffs[static_cast<size_t>(d)].is_zero()
+                    || coeffs[0].is_zero())
+                    continue;
+                neg[static_cast<size_t>(d)] = false;
+                // Отбрасываем полиномы с точным корнем m (например,
+                // (x-m)*x^{d-1}): у них f(m)=0, а не ненулевое кратное N,
+                // и многочлен приводим.
+                {
+                    using U4096 = ::bignum::UInt<4096>;
+                    const U4096 mb(m);
+                    kl::SBig<4096> val;
+                    for (int j = d; j >= 0; --j) {
+                        val = val * kl::SBig<4096>::from_u(mb);
+                        kl::SBig<4096> term;
+                        term.mag = U4096(coeffs[static_cast<size_t>(j)]);
+                        term.neg = neg[static_cast<size_t>(j)];
+                        val = val + term;
+                    }
+                    if (val.is_zero())
+                        continue;
+                }
+                consider_poly_candidate(m, std::move(coeffs), std::move(neg), d,
+                                        sample_scale, forced_skew, best, best_score, found);
+            }
+        }
+    }
+}
+
 // Stage 1 выбора полинома по Клейнжунгу: гладкий c_d, CRT-корни
 // c_d*m^d == n (mod p_1...p_k), выравнивание m по CRT и сбалансированное
 // разложение n по основанию m. Полный LLL-поиск не используется, но такой
@@ -1208,13 +1678,44 @@ inline void search_kleinjung_polys(const T &n, int d, u32 sample_scale,
         T m_lo = integer_root(::bignum::ops::div_q(n, T(lead + 1)), static_cast<u32>(d));
         m_lo = m_lo + T(1);
         if (m_lo > m_hi)
-            continue;
+            m_lo = m_hi;
         const T span = m_hi - m_lo;
-        if (span < T(2))
-            continue;
         const long double span_ld = to_long_double_u(span);
-        if (span_ld < 7429.0L) // меньше произведения трёх минимальных p_j
+        auto eval_candidate_m = [&](const T &m) {
+            if (m <= T(2))
+                return;
+            std::vector<T> coeffs;
+            std::vector<bool> neg;
+            if (!balanced_base_m(n, m, d, coeffs, neg))
+                return;
+            if (coeffs.back() != T(lead))
+                return;
+            const T cprev = coeffs[static_cast<size_t>(d - 1)];
+            consider_poly_candidate(m, std::vector<T>(coeffs), std::vector<bool>(neg), d,
+                                    sample_scale, forced_skew, best, best_score, found);
+            if (cprev + cprev > m) {
+                const T m1 = m + T(1);
+                std::vector<T> c2;
+                std::vector<bool> n2;
+                if (balanced_base_m(n, m1, d, c2, n2) && c2.back() == T(lead))
+                    consider_poly_candidate(m1, std::move(c2), std::move(n2), d, sample_scale,
+                                            forced_skew, best, best_score, found);
+            }
+        };
+
+        // Узкое окно (крупные гладкие lead): CRT не нужен, перебираем все m
+        // окна [m_lo, m_hi] и m_hi+1 целиком.
+        if (span_ld < 7429.0L) {
+            const T m_end = m_hi + T(1);
+            for (T m = m_lo;; ++m) {
+                if (stop_requested())
+                    return;
+                eval_candidate_m(m);
+                if (m >= m_end)
+                    break;
+            }
             continue;
+        }
         long double target = span_ld / 32.0L;
         const long double max_m = 97.0L * 89.0L * 83.0L * 79.0L;
         if (target > max_m)
@@ -1303,27 +1804,6 @@ inline void search_kleinjung_polys(const T &n, int d, u32 sample_scale,
             crt.swap(next);
         }
 
-        auto eval_candidate_m = [&](const T &m) {
-            if (m <= T(2))
-                return;
-            std::vector<T> coeffs;
-            std::vector<bool> neg;
-            if (!balanced_base_m(n, m, d, coeffs, neg))
-                return;
-            if (coeffs.back() != T(lead))
-                return;
-            const T cprev = coeffs[static_cast<size_t>(d - 1)];
-            consider_poly_candidate(m, std::vector<T>(coeffs), std::vector<bool>(neg), d,
-                                    sample_scale, forced_skew, best, best_score, found);
-            if (cprev + cprev > m) {
-                const T m1 = m + T(1);
-                std::vector<T> c2;
-                std::vector<bool> n2;
-                if (balanced_base_m(n, m1, d, c2, n2) && c2.back() == T(lead))
-                    consider_poly_candidate(m1, std::move(c2), std::move(n2), d, sample_scale,
-                                            forced_skew, best, best_score, found);
-            }
-        };
         for (const auto &rm : crt) {
             if (stop_requested())
                 return;
@@ -1440,6 +1920,7 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     }();
 
     search_kleinjung_polys(n, d, sample_scale, leads, forced_skew, best, best_score, found);
+    search_kleinjung_lattice(n, d, sample_scale, leads, forced_skew, best, best_score, found);
 
     // Небольшой резервный перебор классических base-m полиномов (и/или
     // принудительно заданных GNFS_POLY_LEADS): некоторые малые c_d всё ещё

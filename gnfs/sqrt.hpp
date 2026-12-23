@@ -1286,8 +1286,15 @@ inline void rq_scale_sub_small(RadixQ &row, const RadixQ &lead,
 inline RadixQ rq_pow_scalar(u32 a, size_t e, u32 q, size_t K,
                             NttArena *arena = nullptr)
 {
+    // a может быть больше q (например, c_d > 2^24 при q около 2^24):
+    // представляем скаляр полностью в базе q, иначе старшие цифры c_d
+    // теряются и масштаб c_d^{2L} в подъёме корня считается неверно.
     RadixQ base(K, 0);
-    base[0] = a % q;
+    u64 av = static_cast<u64>(a);
+    for (size_t i = 0; i < K && av > 0; ++i) {
+        base[i] = static_cast<u32>(av % q);
+        av /= q;
+    }
     RadixQ res(K, 0);
     res[0] = 1 % q;
     while (e > 0) {

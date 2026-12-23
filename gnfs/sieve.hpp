@@ -312,13 +312,33 @@ struct SqFloor
     i64 q = 0, r = 0;   // текущее floor(N/D) и N mod D
     i64 dq = 0, dr = 0; // разложение шага S по модулю D
     u32 d = 1;
+    double inv_d = 1.0; // 1/d для fdiv_inv (общий на пару последовательностей)
 
+    static i64 fdiv_inv(i64 a, i64 b, double inv)
+    {
+        // b > 0. Приблизительное частное через double (a и b укладываются в
+        // 53 бита) и точная доводка остатка.
+        if (a >= (i64(1) << 53) || a <= -(i64(1) << 53)) {
+            i64 q = a / b;
+            if (a - q * b < 0)
+                --q;
+            return q;
+        }
+        i64 q = static_cast<i64>(static_cast<double>(a) * inv);
+        i64 r = a - q * b;
+        while (r < 0) {
+            --q;
+            r += b;
+        }
+        while (r >= b) {
+            ++q;
+            r -= b;
+        }
+        return q;
+    }
     static i64 fdiv(i64 a, i64 b)
     {
-        i64 q = a / b;
-        if (a - q * b < 0)
-            --q;
-        return q;
+        return fdiv_inv(a, b, 1.0 / static_cast<double>(b));
     }
     void slope(i64 s, u32 dd)
     {
@@ -333,20 +353,29 @@ struct SqFloor
         dq = dq_;
         dr = dr_;
         d = d_;
+        inv_d = 1.0 / static_cast<double>(d_);
+    }
+    void set_slope_inv(i64 dq_, i64 dr_, u32 d_, double inv)
+    {
+        dq = dq_;
+        dr = dr_;
+        d = d_;
+        inv_d = inv;
     }
     void value(i64 c)
     {
-        q = fdiv(c, static_cast<i64>(d));
+        q = fdiv_inv(c, static_cast<i64>(d), inv_d);
         r = c - q * static_cast<i64>(d);
     }
     void next()
     {
         r -= dr;
         q -= dq;
-        if (r < 0) {
-            r += static_cast<i64>(d);
-            --q;
-        }
+        // r после вычитания лежит в (-d, d), поэтому достаточно одной
+        // поправки; ветку заменяем арифметическим сдвигом.
+        const i64 mask = r >> 63;
+        r += static_cast<i64>(d) & mask;
+        q += mask;
     }
 };
 
@@ -374,6 +403,154 @@ struct SqCong
     i64 v_s = 0, v_dq = 0, v_dr = 0;
     u32 u_d = 1, v_d = 1;
 };
+
+inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv);
+
+// Быстрый обратный по простому модулю p (0 < a < p): 32-битные деления
+// в расширенном Евклиде вместо 64-битных. Коэффициенты Безу помещаются в i64.
+inline u32 inv_mod_prime_u32(u32 a, u32 m)
+{
+    u32 r = m, nr = a;
+    i64 t = 0, nt = 1;
+    while (nr != 0) {
+        const u32 q = r / nr;
+        const u32 rr = r - q * nr;
+        r = nr;
+        nr = rr;
+        const i64 tt = t - static_cast<i64>(q) * nt;
+        t = nt;
+        nt = tt;
+    }
+    if (t < 0)
+        t += static_cast<i64>(m);
+    return static_cast<u32>(t);
+}
+
+// Дополнить конгруэнцию по уже вычисленному k = -c2/c1 (mod m).
+// Для m < du достаточно случая A (u = k*v mod m): базис решётки и наклоны
+// при этом не нужны, что экономит частичный Евклид на малых простых.
+inline void sq_finish_cong_from_k(SqCong &c, u32 m, u32 k, i64 du, i64 dv)
+{
+    c.k = k;
+    c.ok = true;
+    if (k == 0) {
+        c.udir = true;
+        return;
+    }
+    if (static_cast<i64>(m) < du)
+        return;
+    // Частичный Евклид: векторы решётки с убывающим |x|; останавливаемся на
+    // первом, у которого |x| < du. Он и есть вектор с минимальным y.
+    const i64 W = du;
+    i64 xp = static_cast<i64>(m), yp = 0, xc = static_cast<i64>(k) - static_cast<i64>(m),
+        yc = 1;
+    auto mag = [](i64 v) -> u64 { return v < 0 ? static_cast<u64>(-v) : static_cast<u64>(v); };
+    int guard = 0;
+    while (xc != 0 && (xc < 0 ? -xc : xc) >= W && guard++ < 200) {
+        const u32 axp = static_cast<u32>(mag(xp));
+        const u32 axc = static_cast<u32>(mag(xc));
+        i64 q = static_cast<i64>(axp / axc);
+        if (q < 1)
+            q = 1;
+        const i64 xd = xp + q * xc, yd = yp + q * yc;
+        xp = xc;
+        yp = yc;
+        xc = xd;
+        yc = yd;
+    }
+    if (xc == 0) {
+        // Цепочка упёрлась в (0, m/|xp|): это значит, что gcd(k, m) = |xp| и
+        // решётка содержит вертикальный вектор. Тогда по u шаг |xp| (столбцов
+        // du/|xp|), а внутри столбца — шаг по v. Базис (xp,yp),(0,m/|xp|).
+        const i64 g = (xp < 0 ? -xp : xp);
+        if (g == 0 || static_cast<i64>(m) % g != 0) {
+            c.ok = false;
+            return;
+        }
+        c.x1 = xp;
+        c.y1 = yp;
+        c.x2 = 0;
+        c.y2 = static_cast<i64>(m) / g;
+        return;
+    }
+    const i64 ax = xc, ay = yc;
+    // Второй носитель: минимальное y из «следующего в цепочке» и
+    // полуконвергента, впервые попадающего в |x| < du.
+    const u32 axp = static_cast<u32>(mag(xp));
+    const u32 axc = static_cast<u32>(mag(xc));
+    i64 q1 = static_cast<i64>(axp / axc);
+    if (q1 < 1)
+        q1 = 1;
+    const i64 b1x = xp + q1 * xc, b1y = yp + q1 * yc;
+    const u32 m0u = (axp > static_cast<u32>(W) ? axp - static_cast<u32>(W) : 0u) / axc + 1u;
+    i64 m0 = static_cast<i64>(m0u);
+    if (m0 < 1)
+        m0 = 1;
+    const i64 b2x = xp + m0 * xc, b2y = yp + m0 * yc;
+    const bool use2 = (b2y <= b1y);
+    const i64 bx = use2 ? b2x : b1x, by = use2 ? b2y : b1y;
+    const auto iabs = [](i64 v) { return v < 0 ? -v : v; };
+    if (iabs(ax) >= W || iabs(bx) >= W || ax * by - bx * ay == 0) {
+        c.ok = false;
+        return;
+    }
+    // Внутренним (шаг внутри столбца) делаем вектор с меньшим охватом по
+    // ширине диапазона столбцов: (du*|y| + dv*|x|)/p.
+    if (du * iabs(ay) + dv * iabs(ax) >= du * iabs(by) + dv * iabs(bx)) {
+        c.x1 = bx;
+        c.y1 = by;
+        c.x2 = ax;
+        c.y2 = ay;
+    } else {
+        c.x1 = ax;
+        c.y1 = ay;
+        c.x2 = bx;
+        c.y2 = by;
+    }
+    if (c.y2 == 0) {
+        c.ok = false;
+        return;
+    }
+    // Наклоны границ j для 4 последовательностей (по u и по v): в
+    // sq_enum_cong они только сдвигаются сложениями на каждый столбец i.
+    {
+        const i64 vx = c.x2, vy = c.y2;
+        const i64 u_s = (vx > 0) ? c.x1 : -c.x1;
+        const i64 v_s = (vy > 0) ? c.y1 : -c.y1;
+        const u32 ud = static_cast<u32>(vx > 0 ? vx : -vx);
+        const u32 vd = static_cast<u32>(vy > 0 ? vy : -vy);
+        const i64 udq = SqFloor::fdiv_inv(u_s, static_cast<i64>(ud), 1.0 / ud);
+        const i64 vdq = SqFloor::fdiv_inv(v_s, static_cast<i64>(vd), 1.0 / vd);
+        c.u_s = u_s;
+        c.u_d = std::max<u32>(1, ud);
+        c.u_dq = udq;
+        c.u_dr = u_s - udq * static_cast<i64>(ud);
+        c.v_s = v_s;
+        c.v_d = std::max<u32>(1, vd);
+        c.v_dq = vdq;
+        c.v_dr = v_s - vdq * static_cast<i64>(vd);
+    }
+}
+
+// Конгруэнция по простому модулю p (rat/alg факторная база): gcd(c1,p)==1,
+// отдельный быстрый путь без gcd и с 32-битным обратным.
+inline SqCong sq_make_cong_prime(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
+{
+    SqCong c;
+    c.p = p;
+    if (c1 == 0 && c2 == 0)
+        return c;
+    if (c1 == 0) {
+        // v = 0 (mod p): редкий случай, общий путь с gdir.
+        return sq_make_cong(p, c1, c2, du, dv);
+    }
+    const u32 inv = inv_mod_prime_u32(c1, p);
+    const u32 k = static_cast<u32>((static_cast<u64>(p)
+                                    - static_cast<u64>(c2) * inv % p)
+                                   % p);
+    sq_finish_cong_from_k(c, p, k, du, dv);
+    return c;
+}
 
 // Построение конгруэнции c1*u + c2*v = 0 (mod p) для области Du x Dv.
 // Модуль может быть составным (элементы pp_* — степени простых). Тогда
@@ -435,97 +612,7 @@ inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
     const u32 k = static_cast<u32>((static_cast<u64>(m)
                                     - static_cast<u64>(c2) * static_cast<u32>(t) % m)
                                    % m);
-    c.k = k;
-    c.ok = true;
-    if (k == 0) {
-        c.udir = true;
-        return c;
-    }
-    // Частичный Евклид: векторы решётки с убывающим |x|; останавливаемся на
-    // первом, у которого |x| < du. Он и есть вектор с минимальным y.
-    const i64 W = du;
-    i64 xp = static_cast<i64>(m), yp = 0, xc = static_cast<i64>(k) - static_cast<i64>(m),
-        yc = 1;
-    int guard = 0;
-    while (xc != 0 && (xc < 0 ? -xc : xc) >= W && guard++ < 200) {
-        i64 q = (xp < 0 ? -xp : xp) / (xc < 0 ? -xc : xc);
-        if (q < 1)
-            q = 1;
-        const i64 xd = xp + q * xc, yd = yp + q * yc;
-        xp = xc;
-        yp = yc;
-        xc = xd;
-        yc = yd;
-    }
-    if (xc == 0) {
-        // Цепочка упёрлась в (0, m/|xp|): это значит, что gcd(k, m) = |xp| и
-        // решётка содержит вертикальный вектор. Тогда по u шаг |xp| (столбцов
-        // du/|xp|), а внутри столбца — шаг по v. Базис (xp,yp),(0,m/|xp|).
-        const i64 g = (xp < 0 ? -xp : xp);
-        if (g == 0 || static_cast<i64>(m) % g != 0) {
-            c.ok = false;
-            return c;
-        }
-        c.x1 = xp;
-        c.y1 = yp;
-        c.x2 = 0;
-        c.y2 = static_cast<i64>(m) / g;
-        return c;
-    }
-    const i64 ax = xc, ay = yc;
-    // Второй носитель: минимальное y из «следующего в цепочке» и
-    // полуконвергента, впервые попадающего в |x| < du.
-    i64 q1 = (xp < 0 ? -xp : xp) / (xc < 0 ? -xc : xc);
-    if (q1 < 1)
-        q1 = 1;
-    const i64 b1x = xp + q1 * xc, b1y = yp + q1 * yc;
-    i64 m0 = (((xp < 0 ? -xp : xp) - W) / (xc < 0 ? -xc : xc)) + 1;
-    if (m0 < 1)
-        m0 = 1;
-    const i64 b2x = xp + m0 * xc, b2y = yp + m0 * yc;
-    const bool use2 = (b2y <= b1y);
-    const i64 bx = use2 ? b2x : b1x, by = use2 ? b2y : b1y;
-    const auto iabs = [](i64 v) { return v < 0 ? -v : v; };
-    if (iabs(ax) >= W || iabs(bx) >= W || ax * by - bx * ay == 0) {
-        c.ok = false;
-        return c;
-    }
-    // Внутренним (шаг внутри столбца) делаем вектор с меньшим охватом по
-    // ширине диапазона столбцов: (du*|y| + dv*|x|)/p.
-    if (du * iabs(ay) + dv * iabs(ax) >= du * iabs(by) + dv * iabs(bx)) {
-        c.x1 = bx;
-        c.y1 = by;
-        c.x2 = ax;
-        c.y2 = ay;
-    } else {
-        c.x1 = ax;
-        c.y1 = ay;
-        c.x2 = bx;
-        c.y2 = by;
-    }
-    if (c.y2 == 0) {
-        c.ok = false;
-        return c;
-    }
-    // Наклоны границ j для 4 последовательностей (по u и по v): в
-    // sq_enum_cong они только сдвигаются сложениями на каждый столбец i.
-    {
-        const i64 vx = c.x2, vy = c.y2;
-        const i64 u_s = (vx > 0) ? c.x1 : -c.x1;
-        const i64 v_s = (vy > 0) ? c.y1 : -c.y1;
-        const u32 ud = static_cast<u32>(vx > 0 ? vx : -vx);
-        const u32 vd = static_cast<u32>(vy > 0 ? vy : -vy);
-        const i64 udq = SqFloor::fdiv(u_s, static_cast<i64>(ud));
-        const i64 vdq = SqFloor::fdiv(v_s, static_cast<i64>(vd));
-        c.u_s = u_s;
-        c.u_d = std::max<u32>(1, ud);
-        c.u_dq = udq;
-        c.u_dr = u_s - udq * static_cast<i64>(ud);
-        c.v_s = v_s;
-        c.v_d = std::max<u32>(1, vd);
-        c.v_dq = vdq;
-        c.v_dr = v_s - vdq * static_cast<i64>(vd);
-    }
+    sq_finish_cong_from_k(c, m, k, du, dv);
     return c;
 }
 
@@ -573,6 +660,20 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
                 mark(u, v);
         return;
     }
+    if (p < du) {
+        // Случай A: в строке ceil(du/p) точек; идём по строке шагом p.
+        i64 u0 = ((c.k * ((v_lo % p + p) % p)) % p - u_lo) % p;
+        if (u0 < 0)
+            u0 += p;
+        for (i64 v = v_lo; v <= v_hi; ++v) {
+            for (i64 u = u_lo + u0; u <= u_hi; u += p)
+                mark(u, v);
+            u0 += c.k;
+            if (u0 >= p)
+                u0 -= p;
+        }
+        return;
+    }
     if (c.x2 == 0) {
         // Вырожденный базис: u = i*x1 (шаг по u), внутри — шаг по v на y2.
         const i64 ax = c.x1, ay = c.y1, by = c.y2; // |ax*by| = p
@@ -597,20 +698,6 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
         }
         return;
     }
-    if (p < du) {
-        // Случай A: в строке ceil(du/p) точек; идём по строке шагом p.
-        i64 u0 = ((c.k * ((v_lo % p + p) % p)) % p - u_lo) % p;
-        if (u0 < 0)
-            u0 += p;
-        for (i64 v = v_lo; v <= v_hi; ++v) {
-            for (i64 u = u_lo + u0; u <= u_hi; u += p)
-                mark(u, v);
-            u0 += c.k;
-            if (u0 >= p)
-                u0 -= p;
-        }
-        return;
-    }
     // Случай B: в строке ровно одна точка, перебираем по столбцам базиса.
     // Границы j берём сразу по обоим ограничениям — по u и по v: иначе на
     // узкой полосе v (L1-тайл) перебор шёл бы по всем j из ширины u и почти
@@ -629,7 +716,8 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
             nmax = std::max(nmax, x);
         }
     }
-    const i64 flo = SqFloor::fdiv(nmin, D), fhi = SqFloor::fdiv(nmax, D);
+    const double inv_D = 1.0 / static_cast<double>(D);
+    const i64 flo = SqFloor::fdiv_inv(nmin, D, inv_D), fhi = SqFloor::fdiv_inv(nmax, D, inv_D);
     const i64 nlo = (nmin - flo * D != 0) ? flo + 1 : flo; // ceil(nmin/D)
     const i64 i_lo = (det > 0) ? nlo : -fhi;
     const i64 i_hi = (det > 0) ? fhi : -nlo;
@@ -639,10 +727,12 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
     const i64 v_lo_j = (vy > 0) ? v_lo : -v_hi;
     const i64 v_hi_j = (vy > 0) ? v_hi : -v_lo;
     SqFloor ulo_f, uhi_f, vlo_f, vhi_f;
-    ulo_f.set_slope(c.u_dq, c.u_dr, c.u_d);
-    uhi_f.set_slope(c.u_dq, c.u_dr, c.u_d);
-    vlo_f.set_slope(c.v_dq, c.v_dr, c.v_d);
-    vhi_f.set_slope(c.v_dq, c.v_dr, c.v_d);
+    const double inv_ud = 1.0 / static_cast<double>(c.u_d);
+    const double inv_vd = 1.0 / static_cast<double>(c.v_d);
+    ulo_f.set_slope_inv(c.u_dq, c.u_dr, c.u_d, inv_ud);
+    uhi_f.set_slope_inv(c.u_dq, c.u_dr, c.u_d, inv_ud);
+    vlo_f.set_slope_inv(c.v_dq, c.v_dr, c.v_d, inv_vd);
+    vhi_f.set_slope_inv(c.v_dq, c.v_dr, c.v_d, inv_vd);
     ulo_f.value(u_lo_j + static_cast<i64>(c.u_d) - 1 - i_lo * c.u_s);
     uhi_f.value(u_hi_j - i_lo * c.u_s);
     vlo_f.value(v_lo_j + static_cast<i64>(c.v_d) - 1 - i_lo * c.v_s);
@@ -750,7 +840,6 @@ inline void sq_enum_rows_add(const SqCong &c, i64 &off, i64 u_lo, i64 du, i64 ro
         }
     }
 }
-
 // Простые в [lo,hi] сегментированным решетом (для диапазона special-q).
 inline std::vector<u32> sq_primes(u32 lo, u32 hi)
 {
@@ -1482,8 +1571,21 @@ private:
         u32 p;
         u32 c1;
         u32 c2;
-        u8 alg;
+        u64 inv; // floor((2^64-1)/p) для проверки делимости умножением
+        bool alg() const { return (idx >> 31) != 0; }
+        u32 index() const { return idx & 0x7FFFFFFFu; }
     };
+
+    static SqHitTest make_hit_test(u32 idx, u32 p, u32 c1, u32 c2, bool alg)
+    {
+        SqHitTest t;
+        t.idx = idx | (alg ? 0x80000000u : 0u);
+        t.p = p;
+        t.c1 = c1;
+        t.c2 = c2;
+        t.inv = ~0ull / static_cast<u64>(p);
+        return t;
+    }
 
     struct SqCtx
     {
@@ -1719,10 +1821,10 @@ private:
             const u32 r = m_rat_m_mod[i];
             const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
             const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
+            const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv);
             if (p < kL1Size) {
                 ctx.cong_rat[i] = sc;
-                ctx.small_tests.push_back({i, p, c1, c2, 0});
+                ctx.small_tests.push_back(make_hit_test(i, p, c1, c2, false));
                 continue;
             }
             sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
@@ -1739,10 +1841,10 @@ private:
             const u32 c2 = (r == kProjectiveRoot)
                                ? sq_mod(B.b2, p)
                                : sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
+            const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv);
             if (p < kL1Size) {
                 ctx.cong_alg[i] = sc;
-                ctx.small_tests.push_back({i, p, c1, c2, 1});
+                ctx.small_tests.push_back(make_hit_test(i, p, c1, c2, true));
                 continue;
             }
             sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
@@ -2010,11 +2112,20 @@ private:
                     for (const SqHitTest &t : ctx.small_tests) {
                         const i64 val = static_cast<i64>(t.c1) * u
                                         + static_cast<i64>(t.c2) * v;
-                        if (val % static_cast<i64>(t.p) == 0) {
-                            if (t.alg)
-                                alg_hits.push_back(t.idx);
+                        // |val| % p == 0 через умножение на обратную величину:
+                        // q = floor(|val| * inv / 2^64) отличается от точного
+                        // частного не более чем на 1, поэтому остаток равен 0
+                        // или p для делящегося val.
+                        const u64 sign = static_cast<u64>(val >> 63);
+                        const u64 av = (static_cast<u64>(val) ^ sign) - sign;
+                        const u64 q = static_cast<u64>(
+                            (static_cast<unsigned __int128>(av) * t.inv) >> 64);
+                        const u64 rem = av - q * static_cast<u64>(t.p);
+                        if (rem == 0 || rem == static_cast<u64>(t.p)) {
+                            if (t.alg())
+                                alg_hits.push_back(t.index());
                             else
-                                rat_hits.push_back(t.idx);
+                                rat_hits.push_back(t.index());
                         }
                     }
                     prepare_weights(static_cast<u32>(b), ctx.weights);

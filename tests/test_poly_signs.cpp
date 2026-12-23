@@ -81,7 +81,10 @@ int main()
     bool saw_neg = false;
     for (bool b : sel.neg)
         saw_neg = saw_neg || b;
-    const bool recon_ok = (signed_eval_at_m(sel, sel.m) == n128);
+    // Stage 1 Клейнжунга (LLL) даёт f(m) = k*N, поэтому проверяем, что
+    // f(m) ненулевое и кратно N, а не только f(m) == N.
+    const T fm = signed_eval_at_m(sel, sel.m);
+    const bool recon_ok = !fm.is_zero() && (fm % n128).is_zero();
     if (!recon_ok || !saw_neg || sel.skew < 1.0) {
         std::cout << "FAIL: select_polynomial recon=" << recon_ok << " signed=" << saw_neg
                   << " skew=" << sel.skew << "\n";
