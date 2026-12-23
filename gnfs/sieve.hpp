@@ -1925,7 +1925,7 @@ private:
                          ? sq_mod_inv(B.b2, p, invp)
                          : sq_mod_inv(B.a2 - static_cast<i64>(r) * B.b2, p, invp);
             };
-            auto emit = [&](u32 idx, const SqCong &sc, u32 c1, u32 c2) {
+            auto emit_cong = [&](u32 idx, const SqCong &sc, u32 c1, u32 c2) {
                 if (p < kL1Size) {
                     ctx.cong_alg[idx] = sc;
                     ctx.small_tests.push_back(make_hit_test(idx, p, c1, c2, true));
@@ -1939,7 +1939,7 @@ private:
                 u32 c1 = 0, c2 = 0;
                 cvals(i, c1, c2);
                 const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv, true);
-                emit(i, sc, c1, c2);
+                emit_cong(i, sc, c1, c2);
                 i = i1;
                 continue;
             }
@@ -1963,7 +1963,7 @@ private:
                     u32 c1 = 0, c2 = 0;
                     cvals(idx, c1, c2);
                     const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv, true);
-                    emit(idx, sc, c1, c2);
+                    emit_cong(idx, sc, c1, c2);
                 }
                 i = i1;
                 continue;
@@ -1989,7 +1989,7 @@ private:
                 SqCong sc;
                 sc.p = p;
                 sq_finish_cong_from_k(sc, p, kk, Du, Dv, true);
-                emit(idx, sc, c1a[j], c2a[j]);
+                emit_cong(idx, sc, c1a[j], c2a[j]);
             }
             i = i1;
         }
