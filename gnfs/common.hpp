@@ -1038,11 +1038,13 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     double best_score = 1e300;
     const u32 dd = static_cast<u32>(std::max(1, d));
 
-    // Неунитарные c_d (2,4,6,...) дают более отрицательную alpha(f) за счёт
-    // проективных корней по p | c_d. Корень для них считается псевдоредукцией
-    // в дереве произведений (gnfs/sqrt.hpp), поэтому по скорости сравним с
-    // унитарным. Список можно переопределить через GNFS_POLY_LEADS.
-    std::vector<u64> leads = {1, 2, 4, 6};
+    // Неунитарные c_d дают более отрицательную alpha(f) за счёт проективных
+    // корней по p | c_d и уменьшают m (коэффициенты ~ (N/c_d)^(1/d)).
+    // Гладкие c_d (произведения малых простых) выгоднее: при том же размере
+    // коэффициентов они добавляют проективные корни, а при увеличении c_d
+    // растёт и число простых с проективным корнем. Список можно
+    // переопределить через GNFS_POLY_LEADS.
+    std::vector<u64> leads = {1, 2, 4, 6, 30030, 510510, 9699690};
     if (const char *e = std::getenv("GNFS_POLY_LEADS")) {
         leads.clear();
         const char *p = e;
@@ -1074,15 +1076,22 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
         m_lo = m_lo + T(1);
         if (m_lo > m_hi)
             m_lo = m_hi;
+        const T span = (m_hi > m_lo) ? (m_hi - m_lo) : T(0);
+        int ncount = kPerLead;
+        if (!span.is_zero() && span < T(static_cast<u64>(kPerLead - 1))) {
+            // Узкое окно (большой c_d): перебираем каждое m, а не одно и то
+            // же значение с шагом 0.
+            ncount = static_cast<int>(span.to_u64()) + 1;
+        }
         const T step =
-            (m_hi > m_lo)
-                ? ::bignum::ops::div_q(m_hi - m_lo, T(kPerLead > 1 ? kPerLead - 1 : 1))
-                : T(0);
+            span.is_zero()
+                ? T(0)
+                : ::bignum::ops::div_q(span, T(ncount > 1 ? ncount - 1 : 1));
 
-        for (int c = 0; c < kPerLead; ++c) {
+        for (int c = 0; c < ncount; ++c) {
             if (stop_requested())
                 break;
-            T m = step.is_zero() ? m_hi : (m_lo + step * T(static_cast<u64>(c)));
+            T m = span.is_zero() ? m_hi : (m_lo + step * T(static_cast<u64>(c)));
             if (m <= T(2))
                 continue;
 
