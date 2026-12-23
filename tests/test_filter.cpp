@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <random>
 #include <set>
 
 using namespace bignum::gnfs;
@@ -21,6 +22,8 @@ static Relation mk(i64 a, std::vector<std::pair<u32, u16>> lpr = {},
     r.rat_pow.push_back(1);
     r.alg_idx.push_back(1);
     r.alg_pow.push_back(1);
+    std::sort(lpr.begin(), lpr.end());
+    std::sort(lpa.begin(), lpa.end());
     r.lp_rat = std::move(lpr);
     r.lp_alg = std::move(lpa);
     r.ab.push_back({a, 1});
@@ -119,6 +122,99 @@ int main()
         check(sf == sw && sq.full_count() == 1,
               "цепочка (q1,r)+(q2,r) склеивается в полную строку");
         std::printf("rlp chain: full=%zu merged=%zu\n", sq.full_count(), sq.merged());
+    }
+
+    // --- 4. Графовый поиск циклов --------------------------------------
+    // Строим граф из 10 000 рёбер: 4 посаженных цикла длин 3, 4, 6, 10 и
+    // случайный рекурсивный лес из оставшихся 9 977 рёбер. Лес не содержит
+    // циклов и после 2-core отсечения должен исчезнуть; все 4 цикла обязаны
+    // склеиться в полные строки с правильной суммой показателей и без
+    // несокращённых (нечётных) LP.
+    {
+        FilterEngine ge;
+        std::vector<Relation> gb;
+        std::vector<std::pair<u32, std::vector<i64>>> planted;
+        u32 next_v = 100000;
+        i64 next_a = 1;
+        for (int len : {3, 4, 6, 10}) {
+            std::vector<u32> vs;
+            for (int i = 0; i < len; ++i)
+                vs.push_back(next_v++);
+            std::vector<i64> cycle_edges;
+            for (int i = 0; i < len; ++i) {
+                const u32 u = vs[static_cast<size_t>(i)];
+                const u32 v = vs[static_cast<size_t>((i + 1) % len)];
+                const i64 a = next_a++;
+                gb.push_back(mk(a, {{u, 1}, {v, 1}}));
+                cycle_edges.push_back(a);
+            }
+            planted.push_back({static_cast<u32>(len), cycle_edges});
+        }
+        // Случайный рекурсивный лес: каждое ребро соединяет новую вершину со
+        // случайной предыдущей; рёбер ровно 9977.
+        std::mt19937_64 rng(0x5eed1234ULL);
+        const u32 tree_v0 = 1000000;
+        const int tree_edges = 9977;
+        for (int i = 1; i <= tree_edges; ++i) {
+            const u32 u = tree_v0 + static_cast<u32>(i);
+            const u32 v = tree_v0 + static_cast<u32>(rng() % static_cast<u64>(i));
+            gb.push_back(mk(next_a++, {{u, 1}, {v, 1}}));
+        }
+        check(gb.size() == 10000, "граф 10 000 рёбер");
+        ge.add_all(gb);
+        ge.reduce();
+        auto gf = ge.full();
+        check(gf.size() == planted.size(), "найдены все посаженные циклы");
+        // Проверяем каждую полную строку: это ровно один из циклов, а
+        // показатели простых сложены (по одному уникальному rat_idx на ребро).
+        std::multiset<std::vector<i64>> got_sigs;
+        for (const auto &r : gf) {
+            check(!relation_has_odd_lp(r), "в полной строке нет нечётных LP");
+            for (const auto &e : r.lp_rat)
+                check((e.second & 1u) == 0, "чётность rat LP сокращена");
+            for (const auto &e : r.lp_alg)
+                check((e.second & 1u) == 0, "чётность alg LP сокращена");
+            // У всех рёбер цикла rat_idx={0} pow 1 и alg_idx={1} pow 1:
+            // сумма показателей обязана равняться длине цикла.
+            check(r.rat_idx.size() == 1 && r.rat_idx[0] == 0
+                      && r.rat_pow.size() == 1
+                      && r.rat_pow[0] == r.ab.size(),
+                  "показатели rat сложены по длине цикла");
+            check(r.alg_idx.size() == 1 && r.alg_idx[0] == 1
+                      && r.alg_pow.size() == 1
+                      && r.alg_pow[0] == r.ab.size(),
+                  "показатели alg сложены по длине цикла");
+            std::vector<i64> sig;
+            for (const auto &ab : r.ab)
+                sig.push_back(ab.first);
+            std::sort(sig.begin(), sig.end());
+            got_sigs.insert(sig);
+        }
+        for (const auto &pl : planted) {
+            std::vector<i64> want = pl.second;
+            std::sort(want.begin(), want.end());
+            check(got_sigs.count(want) == 1, "цикл длины найден с теми же рёбрами");
+        }
+        std::printf("graph cycles: full=%zu merged=%zu\n", gf.size(), ge.merged());
+    }
+
+    // 1-LP листья на концах пути замыкаются через землю в полный цикл.
+    {
+        FilterEngine le;
+        std::vector<Relation> lb;
+        lb.push_back(mk(501, {{1001, 1}}));                  // лист в u
+        lb.push_back(mk(502, {{1001, 1}, {1002, 1}}));       // путь u-v
+        lb.push_back(mk(503, {{1002, 1}, {1003, 1}}));       // путь v-w
+        lb.push_back(mk(504, {{1003, 1}}));                  // лист в w
+        le.add_all(lb);
+        le.reduce();
+        auto lf = le.full();
+        check(lf.size() == 1, "1-LP листья замыкают путь в полный цикл");
+        if (lf.size() == 1) {
+            check(!relation_has_odd_lp(lf[0]), "цикл с листьями сократил все LP");
+            check(signatures(lf) == std::multiset<std::vector<i64>>{sig_of({501, 502, 503, 504})},
+                  "в цикле с листьями все четыре строки");
+        }
     }
 
     std::printf(fails ? "ТЕСТ ПРОВАЛЕН (%d)\n" : "ТЕСТ ПРОЙДЕН\n", fails);

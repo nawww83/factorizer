@@ -71,6 +71,20 @@ inline std::vector<u32> sge_sxor(const std::vector<u32> &a, const std::vector<u3
     return out;
 }
 
+// Максимальный средний вес живой строки, после которого SGE прекращают:
+// дальше строки становятся слишком плотными, и блочный Ланцош начинает
+// промахиваться кэшем сильнее, чем выигрывает от уменьшения матрицы.
+// Переопределяется GNFS_SGE_MAX_AVG (0 отключает раннюю остановку).
+inline double sge_max_avg_weight()
+{
+    static const double v = [] {
+        if (const char *s = std::getenv("GNFS_SGE_MAX_AVG"))
+            return std::strtod(s, nullptr);
+        return 90.0;
+    }();
+    return v;
+}
+
 inline SgeStage sge_compress(std::vector<std::vector<u32>> rows, u32 ncols)
 {
     SgeStage st;
@@ -93,6 +107,15 @@ inline SgeStage sge_compress(std::vector<std::vector<u32>> rows, u32 ncols)
     rows.clear();
     rows.shrink_to_fit();
 
+    size_t live_cnt = 0;
+    size_t total_w = 0;
+    for (u32 r = 0; r < R; ++r) {
+        if (!live[r])
+            continue;
+        ++live_cnt;
+        total_w += cols[r].size();
+    }
+
     // Убирает ВСЕ вхождения строки r в столбец c (дубликаты возникают при
     // повторном переиндексировании слитой строки).
     auto drop_from_col = [&](u32 c, u32 r) {
@@ -108,6 +131,8 @@ inline SgeStage sge_compress(std::vector<std::vector<u32>> rows, u32 ncols)
     auto remove_row = [&](u32 r) {
         if (!live[r])
             return;
+        total_w -= cols[r].size();
+        --live_cnt;
         for (u32 c : cols[r])
             drop_from_col(c, r);
         live[r] = 0;
@@ -150,11 +175,16 @@ inline SgeStage sge_compress(std::vector<std::vector<u32>> rows, u32 ncols)
     // либо ни одной), поэтому пространство зависимостей сохраняется, а
     // заполнение падает.
     //
-    // ВАЖНО: сливать 3 и более строк в одну нельзя — теряются зависимости,
-    // использующие лишь часть из них (например, пару), и при большом числе
-    // таких слияний ядро вырождается в пустое при том, что зависимости
-    // заведомо есть (строк больше, чем столбцов).
-    for (size_t max_w : {2, 2, 2, 2}) {
+    // ВАЖНО: сливать 3 и более строк в ОДНУ нельзя — теряются зависимости,
+    // использующие лишь часть из них. Для столбца веса k >= 2 правильная
+    // операция — заменить k строк на k-1 разность (r_i XOR r_0) и удалить
+    // r_0: пространство зависимостей сохраняется, а столбец исчезает.
+    // Для веса 2 эта формула совпадает с прежним слиянием двух строк.
+    const double max_avg = sge_max_avg_weight();
+    for (size_t max_w : {2, 2, 2, 3, 4}) {
+        if (max_avg > 0.0 && live_cnt > 0
+            && static_cast<double>(total_w) / static_cast<double>(live_cnt) >= max_avg)
+            break;
         std::vector<u32> cands;
         size_t scanned = 0;
         for (const auto &kv : col_rows) {
@@ -163,8 +193,12 @@ inline SgeStage sge_compress(std::vector<std::vector<u32>> rows, u32 ncols)
             if (kv.second.size() >= 2 && kv.second.size() <= max_w)
                 cands.push_back(kv.first);
         }
+        size_t processed = 0;
         for (u32 c : cands) {
             if (stop_requested())
+                break;
+            if (max_avg > 0.0 && ((++processed & 0x3FFu) == 0) && live_cnt > 0
+                && static_cast<double>(total_w) / static_cast<double>(live_cnt) >= max_avg)
                 break;
             auto it = col_rows.find(c);
             if (it == col_rows.end() || it->second.size() < 2
@@ -182,27 +216,54 @@ inline SgeStage sge_compress(std::vector<std::vector<u32>> rows, u32 ncols)
                 return cols[a].size() < cols[b].size();
             });
             const u32 pivot = rl[0];
-            if (cols[pivot].size() > 64)
+            if (cols[pivot].size() > 96)
                 continue;
-            const std::vector<u32> old_cols = cols[pivot];
-            for (size_t k = 1; k < rl.size(); ++k) {
-                const u32 r = rl[k];
+            if (rl.size() == 2) {
+                const u32 r = rl[1];
                 if (!live[r] || r == pivot)
                     continue;
+                const std::vector<u32> old_cols = cols[pivot];
+                total_w -= cols[pivot].size();
                 cols[pivot] = sge_sxor(cols[pivot], cols[r]);
+                total_w += cols[pivot].size();
                 hist[pivot] = sge_sxor(hist[pivot], hist[r]);
                 // Удаляем r полностью: иначе его id останется в col_rows и
                 // «мёртвая» строка может быть выбрана опорой следующей
                 // склейки — тогда история живой строки теряется.
                 remove_row(r);
                 ++dbg_merges;
+                // Перестроить индекс для pivot: убрать по старым столбцам,
+                // добавить по новым.
+                for (u32 oc : old_cols)
+                    drop_from_col(oc, pivot);
+                for (u32 nc : cols[pivot])
+                    col_rows[nc].push_back(pivot);
+            } else {
+                // k >= 3: r_i <- r_i XOR pivot для всех i > 0, затем pivot
+                // удаляется как синглетон по столбцу c. Все истории меняются
+                // так же, как строки, поэтому зависимости разворачиваются в
+                // исходные строки без потерь.
+                const std::vector<u32> base_cols = cols[pivot];
+                const std::vector<u32> base_hist = hist[pivot];
+                for (size_t k = 1; k < rl.size(); ++k) {
+                    const u32 r = rl[k];
+                    if (!live[r] || r == pivot)
+                        continue;
+                    const std::vector<u32> old_r_cols = cols[r];
+                    const std::vector<u32> newc = sge_sxor(cols[r], base_cols);
+                    const std::vector<u32> newh = sge_sxor(hist[r], base_hist);
+                    total_w -= cols[r].size();
+                    total_w += newc.size();
+                    for (u32 oc : old_r_cols)
+                        drop_from_col(oc, r);
+                    cols[r] = newc;
+                    hist[r] = newh;
+                    for (u32 nc : cols[r])
+                        col_rows[nc].push_back(r);
+                    ++dbg_merges;
+                }
+                remove_row(pivot);
             }
-            // Перестроить индекс для pivot: убрать по старым столбцам,
-            // добавить по новым.
-            for (u32 oc : old_cols)
-                drop_from_col(oc, pivot);
-            for (u32 nc : cols[pivot])
-                col_rows[nc].push_back(pivot);
         }
         prune_singletons();
     }

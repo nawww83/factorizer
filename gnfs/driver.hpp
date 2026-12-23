@@ -396,8 +396,45 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         // последние окна дают ~3000-4700 полных строк из ~138000, а на
         // 256 битах выход падает ниже порога задолго до конца диапазона q.
         const size_t sq_min_gain = std::max<size_t>(256, need_rows / 100);
+        // На числах >=240 бит special-q идёт с RLP=1: отношение сырых строк к
+        // полным ~12-16, поэтому копим большой батч в плоском CSR-пуле
+        // FilterEngine (листья ~40 байт/строка) и лишь затем запускаем
+        // графовый reduce(). На 210..240 бит (RLP=0) фильтруем по-прежнему
+        // после каждого окна q, чтобы не копить лишние сырые строки.
+        const double sq_raw_factor = [] {
+            if (const char *e = std::getenv("GNFS_SQ_RAW_FACTOR"))
+                return std::strtod(e, nullptr);
+            return -1.0;
+        }();
+        const double sq_factor =
+            (sq_raw_factor > 0.0) ? sq_raw_factor : (nbits >= 240 ? 12.0 : 1.1);
+        const size_t sq_batch_raw = std::max<size_t>(
+            sq_target, static_cast<size_t>(need_rows * sq_factor));
+        size_t pending_raw = 0;
+        size_t raw_since_prune = 0;
+        size_t full_before_batch = engine.full_count();
         int empty_rounds = 0;
         int low_gain_rounds = 0;
+        auto flush_special_q = [&](u32 qhi) {
+            if (pending_raw == 0)
+                return;
+            const auto tf = std::chrono::steady_clock::now();
+            engine.reduce();
+            stats.filter_seconds += secs(tf, std::chrono::steady_clock::now());
+            stats.filtered_relations = engine.full_count();
+            const size_t full_after = engine.full_count();
+            const size_t gained =
+                full_after > full_before_batch ? full_after - full_before_batch : 0;
+            if (gained < sq_min_gain)
+                ++low_gain_rounds;
+            else
+                low_gain_rounds = 0;
+            say("GNFS: special-q: q до " + std::to_string(qhi) + ", сырых "
+                + std::to_string(stats.raw_relations) + ", полных "
+                + std::to_string(full_after) + " / " + std::to_string(need_rows));
+            pending_raw = 0;
+            full_before_batch = full_after;
+        };
         for (int i = 0; i < 400 && engine.full_count() < need_rows; ++i) {
             if (stop_requested())
                 return std::nullopt;
@@ -414,29 +451,30 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             const auto tq = std::chrono::steady_clock::now();
             GnfsSieve<T> sqs(n, model, params, fb);
             std::vector<Relation> batch = sqs.run_special_q(sq_target, qlo, qhi, status_cb);
-            stats.raw_relations += batch.size();
+            const size_t got = batch.size();
+            stats.raw_relations += got;
             stats.sieve_seconds += secs(tq, std::chrono::steady_clock::now());
-            if (batch.empty())
+            if (got == 0)
                 ++empty_rounds;
             else
                 empty_rounds = 0;
             const auto tf = std::chrono::steady_clock::now();
-            const size_t full_before = engine.full_count();
             engine.add_all(batch);
-            engine.reduce();
             stats.filter_seconds += secs(tf, std::chrono::steady_clock::now());
-            stats.filtered_relations = engine.full_count();
-            const size_t full_after = engine.full_count();
-            const size_t gained =
-                full_after > full_before ? full_after - full_before : 0;
-            if (gained < sq_min_gain)
-                ++low_gain_rounds;
-            else
-                low_gain_rounds = 0;
-            say("GNFS: special-q: q до " + std::to_string(qhi) + ", сырых "
-                + std::to_string(stats.raw_relations) + ", полных "
-                + std::to_string(full_after) + " / " + std::to_string(need_rows));
-            if (qhi >= sq_qmax || qhi >= 0x7FFFFFFFu) {
+            pending_raw += got;
+            raw_since_prune += got;
+            if (raw_since_prune >= 500000) {
+                const auto tp = std::chrono::steady_clock::now();
+                engine.prune_singletons();
+                stats.filter_seconds += secs(tp, std::chrono::steady_clock::now());
+                raw_since_prune = 0;
+            }
+            const bool q_done = (qhi >= sq_qmax || qhi >= 0x7FFFFFFFu);
+            if (pending_raw >= sq_batch_raw || q_done || empty_rounds >= 6
+                || low_gain_rounds >= 3) {
+                flush_special_q(qhi);
+            }
+            if (q_done) {
                 say("GNFS: special-q: диапазон q исчерпан");
                 break;
             }
@@ -450,6 +488,8 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
                 break;
             }
         }
+        if (pending_raw > 0)
+            flush_special_q(qlo > 0 ? qlo - 1 : 0);
         sq_ready = engine.full_count() >= need_rows;
     }
 
@@ -580,12 +620,15 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         if (want_lanczos) {
             const u32 hw = std::thread::hardware_concurrency();
             const u32 threads = hw ? hw : 1;
-            // Сжатие перед Ланцошем включается только по GNFS_LANCZOS_SGE=1.
-            // Замер на 128-битном прогоне: сжатие стоит ~1 с (38.9k x 35.3k ->
-            // 27.1k x 21.4k), сам Ланцош быстрее, но развёрнутые через hist
-            // зависимости получаются ПЛОТНЕЕ, и sqrt дорожает сильнее, чем
-            // экономит СЛАУ: 32.2 с против 29.5 с по всему конвейеру.
-            const bool lanczos_sge = std::getenv("GNFS_LANCZOS_SGE") != nullptr;
+            // Сжатие перед Ланцошем по умолчанию включено для больших матриц
+            // (>100 000 столбцов): без SGE блочный Ланцош получает вдвое
+            // более плотную матрицу. GNFS_LANCZOS_SGE=0/1 и
+            // GNFS_NO_LANCZOS_SGE позволяют переопределить для замеров.
+            bool lanczos_sge = ncols >= 100000;
+            if (const char *e = std::getenv("GNFS_LANCZOS_SGE"))
+                lanczos_sge = std::atoi(e) != 0;
+            if (std::getenv("GNFS_NO_LANCZOS_SGE") != nullptr)
+                lanczos_sge = false;
             const auto ts = std::chrono::steady_clock::now();
             SgeCore core;
             const std::vector<std::vector<u32>> *lanc_rows = &rows;

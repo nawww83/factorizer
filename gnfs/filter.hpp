@@ -28,14 +28,15 @@
 
 namespace bignum::gnfs {
 
-// LP-идентификатор: у рациональной стороны — само простое (бит 63 свободен),
-// у алгебраической — ключ идеала (q, s) с установленным старшим битом.
+// LP-идентификатор вершины графа: у рациональной стороны — само простое
+// (бит 63 свободен), у алгебраической — ключ идеала (q, s) с установленным
+// старшим битом (см. ТЗ этапа 10).
+inline u64 lp_id_alg(u64 key) { return (1ULL << 63) | key; }
+
 inline u64 lp_id(u32 value, bool alg)
 {
-    return (static_cast<u64>(value) << 1) | (alg ? 1u : 0u);
+    return alg ? lp_id_alg(value) : static_cast<u64>(value);
 }
-
-inline u64 lp_id_alg(u64 key) { return (1ULL << 63) | key; }
 
 inline bool relation_has_odd_lp(const Relation &r)
 {
@@ -271,7 +272,10 @@ public:
         append_row_lps(m_lps_buf);
         m_row_node.push_back(-1 - leaf); // лист
         m_alive.push_back(1);
+        ++m_alive_hint;
         m_is_leaf.push_back(1);
+        m_row_weight.push_back(static_cast<u32>(
+            r.rat_idx.size() + r.alg_idx.size() + r.ab.size() + 1));
         for (u64 k : m_lps_buf) {
             u32 slot = 0, n = 0;
             m_adj.push_back(k, id, slot, n);
@@ -304,7 +308,17 @@ public:
                 continue;
             push_lp(static_cast<u32>(slot), len);
         }
-        work();
+        // Графовый поиск циклов: находим фундаментальные циклы в 2-ядере
+        // графа больших простых (включая висячие 1-LP листья через общую
+        // вершину-землю) и материализуем их в полные строки. Попарная жадная
+        // склейка ниже остаётся для гиперрёбер (>2 LP) и остатка.
+        find_cycles(24);
+        // Жадная склейка нужна только для гиперрёбер (>2 LP): строки с 0..2 LP
+        // полностью обрабатываются графовым поиском циклов. Не запускаем
+        // work() на миллионах обычных 1/2-LP строк special-q, иначе он снова
+        // строит длинные цепочки и дублирует рёбра в пуле.
+        if (m_has_live_hyper)
+            work();
         // После склеек часть соотношений стала бесполезной (LP без пары).
         // Освобождаем их под порогом: на миллионах сырых строк это гигабайты.
         // Порог нужен потому, что синглетон может дождаться пары в следующей
@@ -317,6 +331,329 @@ public:
         // Порог переопределяется GNFS_COMPACT_AT (для замеров и тестов).
         if (m_leaf.size() >= compact_at() && m_live_leaves * 2 < m_leaf.size())
             compact();
+    }
+
+    // Графовый поиск циклов среди живых строк с 1 или 2 нечётными LP.
+    // Вершины — LP-ключи (0 — общая вершина-«земля» для 1-LP листьев),
+    // рёбра — строки. Алгоритм:
+    //   1) 2-core pruning: очередь вершин степени 1 удаляет все листья;
+    //   2) остовный лес (DSU) по рёбрам в порядке возрастания веса строки;
+    //   3) для каждой хорды ищем путь в дереве подъёмом к LCA и, если длина
+    //      цикла <= max_cycle_len, склеиваем строки цикла в полную.
+    // Возвращает число материализованных циклов.
+    size_t find_cycles(size_t max_cycle_len = 24)
+    {
+        if (max_cycle_len < 2 || stop_requested())
+            return 0;
+
+        struct GEdge
+        {
+            u32 u, v;
+            u32 row;
+            u32 weight;
+        };
+        std::vector<GEdge> edges;
+        if (m_alive_hint > 0)
+            edges.reserve(m_alive_hint);
+        std::vector<u32> slot_to_v(m_adj.keys(), 0xFFFFFFFFu);
+        std::vector<u32> deg;
+        std::vector<u32> pending_leaf;
+        deg.push_back(0); // вершина 0 — земля для 1-LP листьев
+        pending_leaf.push_back(0xFFFFFFFFu);
+        u32 nv = 1;
+
+        auto get_v = [&](u64 key) -> u32 {
+            const u32 slot = m_adj.find(key);
+            if (slot == LpAdj::npos)
+                return 0xFFFFFFFFu;
+            u32 &v = slot_to_v[slot];
+            if (v == 0xFFFFFFFFu) {
+                v = nv++;
+                deg.push_back(0);
+                pending_leaf.push_back(0xFFFFFFFFu);
+            }
+            return v;
+        };
+
+        const u32 rows_total = static_cast<u32>(m_row_node.size());
+        size_t live_count = 0;
+        size_t consumed_rows = 0;
+        size_t cycles = 0;
+        m_has_live_hyper = false;
+        for (u32 id = 0; id < rows_total; ++id) {
+            if ((id & 0xFFFu) == 0 && stop_requested())
+                return 0;
+            if (!m_alive[id])
+                continue;
+            ++live_count;
+            const u32 nl = row_lps_size(id);
+            if (nl > 2) {
+                m_has_live_hyper = true;
+                continue;
+            }
+            if (nl != 1 && nl != 2)
+                continue;
+            const u64 *lp = row_lps_ptr(id);
+            const u32 u = get_v(lp[0]);
+            if (u == 0xFFFFFFFFu)
+                continue;
+            if (nl == 1) {
+                // Две 1-LP строки в одной вершине сразу дают полную строку
+                // (цикл длины 2 через землю). Забираем такие пары здесь, чтобы
+                // не терять их из-за общего дерева с землёй.
+                const u32 other = pending_leaf[u];
+                if (other == 0xFFFFFFFFu) {
+                    pending_leaf[u] = id;
+                    continue;
+                }
+                pending_leaf[u] = 0xFFFFFFFFu;
+                const i32 node = static_cast<i32>(m_nodes.size());
+                m_nodes.push_back({m_row_node[other], m_row_node[id]});
+                m_alive[other] = 0;
+                m_is_leaf[other] = 0;
+                m_alive[id] = 0;
+                m_is_leaf[id] = 0;
+                consumed_rows += 2;
+                ++m_merged;
+                m_full_rows.push_back(materialize_release(node));
+                ++cycles;
+                continue;
+            }
+            const u32 v = get_v(lp[1]);
+            if (v == 0xFFFFFFFFu || v == u)
+                continue;
+            const u32 w = (id < m_row_weight.size()) ? m_row_weight[id] : 1u;
+            edges.push_back({u, v, id, w});
+            ++deg[u];
+            ++deg[v];
+        }
+        // Незакрытые 1-LP листья (не более одного на вершину) снова связываем с
+        // землёй: путь между двумя такими вершинами замкнёт их в цикл.
+        for (u32 v = 1; v < nv; ++v) {
+            const u32 id = pending_leaf[v];
+            if (id == 0xFFFFFFFFu)
+                continue;
+            const u32 w = (id < m_row_weight.size()) ? m_row_weight[id] : 1u;
+            edges.push_back({v, 0, id, w});
+            ++deg[v];
+            ++deg[0];
+        }
+        if (edges.empty()) {
+            m_alive_hint = (live_count > consumed_rows) ? (live_count - consumed_rows) : 0;
+            return cycles;
+        }
+
+        const u32 V = nv;
+        const size_t E = edges.size();
+        std::vector<u32> off(static_cast<size_t>(V) + 1, 0);
+        for (u32 v = 0; v < V; ++v)
+            off[v + 1] = off[v] + deg[v];
+        std::vector<u32> adj(2 * E);
+        std::vector<u32> cur = off;
+        for (u32 ei = 0; ei < E; ++ei) {
+            adj[cur[edges[ei].u]++] = ei;
+            adj[cur[edges[ei].v]++] = ei;
+        }
+
+        // --- 2-core pruning -------------------------------------------------
+        std::vector<char> alive_edge(E, 1);
+        std::queue<u32> queue;
+        for (u32 v = 0; v < V; ++v)
+            if (deg[v] == 1)
+                queue.push(v);
+        while (!queue.empty()) {
+            const u32 v = queue.front();
+            queue.pop();
+            if (deg[v] != 1)
+                continue;
+            u32 found = 0xFFFFFFFFu;
+            for (u32 k = off[v]; k < off[v + 1]; ++k) {
+                if (alive_edge[adj[k]]) {
+                    found = adj[k];
+                    break;
+                }
+            }
+            if (found == 0xFFFFFFFFu)
+                continue;
+            alive_edge[found] = 0;
+            const GEdge &e = edges[found];
+            if (deg[e.u] > 0)
+                --deg[e.u];
+            if (deg[e.v] > 0)
+                --deg[e.v];
+            if (deg[e.u] == 1)
+                queue.push(e.u);
+            if (deg[e.v] == 1)
+                queue.push(e.v);
+        }
+        std::vector<u32> alive_ids;
+        alive_ids.reserve(E);
+        for (u32 ei = 0; ei < E; ++ei)
+            if (alive_edge[ei])
+                alive_ids.push_back(ei);
+        std::vector<u32>().swap(adj);
+        std::vector<u32>().swap(off);
+        std::vector<u32>().swap(cur);
+        std::vector<u32>().swap(deg);
+        if (alive_ids.empty()) {
+            m_alive_hint = (live_count > consumed_rows) ? (live_count - consumed_rows) : 0;
+            return cycles;
+        }
+
+        // Приоритет остову — более разреженные исходные строки.
+        std::sort(alive_ids.begin(), alive_ids.end(), [&](u32 a, u32 b) {
+            if (edges[a].weight != edges[b].weight)
+                return edges[a].weight < edges[b].weight;
+            return edges[a].row < edges[b].row;
+        });
+
+        // --- остовный лес (DSU) --------------------------------------------
+        std::vector<u32> dsu(V);
+        std::vector<u8> rankv(V, 0);
+        for (u32 v = 0; v < V; ++v)
+            dsu[v] = v;
+        auto dfind = [&](u32 x) {
+            while (dsu[x] != x) {
+                dsu[x] = dsu[dsu[x]];
+                x = dsu[x];
+            }
+            return x;
+        };
+        std::vector<u32> tree_ids, chord_ids;
+        tree_ids.reserve(V > 0 ? V - 1 : 0);
+        for (u32 ei : alive_ids) {
+            u32 a = dfind(edges[ei].u);
+            u32 b = dfind(edges[ei].v);
+            if (a != b) {
+                if (rankv[a] < rankv[b])
+                    std::swap(a, b);
+                dsu[b] = a;
+                if (rankv[a] == rankv[b])
+                    ++rankv[a];
+                tree_ids.push_back(ei);
+            } else {
+                chord_ids.push_back(ei);
+            }
+        }
+        std::vector<u32>().swap(dsu);
+        std::vector<u8>().swap(rankv);
+        if (chord_ids.empty() || tree_ids.empty()) {
+            m_alive_hint = (live_count > consumed_rows) ? (live_count - consumed_rows) : 0;
+            return cycles;
+        }
+
+        // --- дерево и пути к LCA -------------------------------------------
+        const size_t T = tree_ids.size();
+        std::vector<u32> toff(static_cast<size_t>(V) + 1, 0);
+        for (u32 ei : tree_ids) {
+            ++toff[edges[ei].u + 1];
+            ++toff[edges[ei].v + 1];
+        }
+        for (u32 v = 0; v < V; ++v)
+            toff[v + 1] += toff[v];
+        std::vector<u32> tadj(2 * T);
+        std::vector<u32> tcur = toff;
+        for (u32 ei : tree_ids) {
+            tadj[tcur[edges[ei].u]++] = ei;
+            tadj[tcur[edges[ei].v]++] = ei;
+        }
+        std::vector<u32>().swap(tcur);
+
+        constexpr u32 kNone = 0xFFFFFFFFu;
+        std::vector<u32> parent(V, kNone), depth(V, 0), pedge(V, kNone);
+        std::vector<u32> stack;
+        stack.reserve(V);
+        for (u32 root = 0; root < V; ++root) {
+            if (parent[root] != kNone || toff[root] == toff[root + 1])
+                continue;
+            parent[root] = root;
+            depth[root] = 0;
+            stack.push_back(root);
+            while (!stack.empty()) {
+                const u32 x = stack.back();
+                stack.pop_back();
+                for (u32 k = toff[x]; k < toff[x + 1]; ++k) {
+                    const u32 ei = tadj[k];
+                    const u32 y = (edges[ei].u == x) ? edges[ei].v : edges[ei].u;
+                    if (parent[y] == kNone) {
+                        parent[y] = x;
+                        depth[y] = depth[x] + 1;
+                        pedge[y] = ei;
+                        stack.push_back(y);
+                    }
+                }
+            }
+        }
+
+        // --- фундаментальные циклы по хордам --------------------------------
+        std::vector<u32> path_rows;
+        path_rows.reserve(max_cycle_len + 1);
+        for (u32 ei : chord_ids) {
+            if ((cycles & 0xFFu) == 0 && stop_requested())
+                break;
+            const GEdge &ce = edges[ei];
+            if (!m_alive[ce.row])
+                continue;
+            u32 a = ce.u, b = ce.v;
+            if (parent[a] == kNone || parent[b] == kNone)
+                continue;
+            path_rows.clear();
+            path_rows.push_back(ce.row);
+            bool ok = true;
+            while (a != b) {
+                if (path_rows.size() >= max_cycle_len) {
+                    ok = false; // путь + хорда длиннее лимита
+                    break;
+                }
+                if (depth[a] >= depth[b]) {
+                    if (parent[a] == a) {
+                        ok = false;
+                        break;
+                    }
+                    const u32 pe = pedge[a];
+                    const u32 row = edges[pe].row;
+                    if (!m_alive[row]) {
+                        ok = false;
+                        break;
+                    }
+                    path_rows.push_back(row);
+                    a = parent[a];
+                } else {
+                    if (parent[b] == b) {
+                        ok = false;
+                        break;
+                    }
+                    const u32 pe = pedge[b];
+                    const u32 row = edges[pe].row;
+                    if (!m_alive[row]) {
+                        ok = false;
+                        break;
+                    }
+                    path_rows.push_back(row);
+                    b = parent[b];
+                }
+            }
+            if (!ok || path_rows.size() < 2)
+                continue;
+
+            i32 root = m_row_node[path_rows[0]];
+            for (size_t k = 1; k < path_rows.size(); ++k) {
+                const i32 right = m_row_node[path_rows[k]];
+                const i32 idx = static_cast<i32>(m_nodes.size());
+                m_nodes.push_back({root, right});
+                root = idx;
+            }
+            for (u32 row : path_rows) {
+                m_alive[row] = 0;
+                m_is_leaf[row] = 0;
+            }
+            consumed_rows += path_rows.size();
+            m_merged += path_rows.size() - 1;
+            m_full_rows.push_back(materialize_release(root));
+            ++cycles;
+        }
+        m_alive_hint = (live_count > consumed_rows) ? (live_count - consumed_rows) : 0;
+        return cycles;
     }
 
     // Освободить память «синглетонов».
@@ -442,6 +779,8 @@ private:
     std::vector<u32> m_lps_off, m_lps_len;
     std::vector<char> m_alive;                // строка ещё не склеена
     std::vector<char> m_is_leaf;              // строка — исходное соотношение
+    std::vector<u32> m_row_weight;            // приблизительный вес строки (ненулевых)
+    bool m_has_live_hyper = false;            // есть живые строки с >2 LP
     std::vector<std::pair<i32, i32>> m_nodes; // внутренние узлы (a,b)
     std::vector<Relation> m_full_rows;        // готовые полные строки
 
@@ -741,6 +1080,10 @@ private:
             m_row_node.push_back(node);
             m_alive.push_back(1);
             m_is_leaf.push_back(0); // строка из склейки: очищать её нельзя
+            const u64 ww = static_cast<u64>(m_row_weight[r1])
+                           + static_cast<u64>(m_row_weight[r2]);
+            m_row_weight.push_back(
+                static_cast<u32>(std::min<u64>(ww, std::numeric_limits<u32>::max())));
             for (u64 k : m_merged_buf) {
                 u32 s = 0, n = 0;
                 m_adj.push_back(k, id, s, n);

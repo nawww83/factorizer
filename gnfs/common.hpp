@@ -817,11 +817,9 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_rat = 1u << 26;
         p.lp_alg = 1u << 26;
         p.sieve_A = 1u << 14;
-    } else if (bits <= 330) {
-        // 240..320 бит (и до 330): увеличенные РФБ/АФБ, lp 2^28 и область
-        // special-q 2^22 — этап 7 (см. README). Большие базы при d = 5 дают
-        // заметно больше гладких норм на одно q; область 2^22 балансируется
-        // по приведённому базису решётки.
+    } else if (bits <= 260) {
+        // 240..260 бит: параметры этапа 7 (см. README, этап 7); RLP=1 на
+        // special-q включается автоматически с 240 бит (см. sq_effective_rlp).
         p.d = 5;
         p.bound_rat = 1u << 20;
         p.bound_alg = 1u << 21;
@@ -829,22 +827,36 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_alg = 1u << 28;
         p.sieve_A = 1u << 14;
         p.maxbox = 1u << 22;
-    } else if (bits <= 380) {
+    } else if (bits <= 310) {
+        // 260..310 бит (этап 10): d=5, РФБ 2^20, АФБ 2^21, RLP до 2^29,
+        // ALP до 2^28, special-q 2^22.
         p.d = 5;
         p.bound_rat = 1u << 20;
         p.bound_alg = 1u << 21;
+        p.lp_rat = 1u << 29;
+        p.lp_alg = 1u << 28;
+        p.sieve_A = 1u << 14;
+        p.maxbox = 1u << 22;
+    } else if (bits <= 360) {
+        // 310..360 бит (этап 10): РФБ 2^21, АФБ 2^22, lp 2^30/2^29,
+        // область special-q 2^23.
+        p.d = 5;
+        p.bound_rat = 1u << 21;
+        p.bound_alg = 1u << 22;
         p.lp_rat = 1u << 30;
-        p.lp_alg = 1u << 31;
+        p.lp_alg = 1u << 29;
         p.sieve_A = 1u << 14;
-        p.maxbox = 1u << 22;
+        p.maxbox = 1u << 23;
     } else {
+        // >360 бит (этап 10): d=6, РФБ 2^21, АФБ 2^22, lp 2^31/2^30,
+        // область special-q 2^23.
         p.d = 6;
-        p.bound_rat = 1u << 20;
-        p.bound_alg = 1u << 21;
+        p.bound_rat = 1u << 21;
+        p.bound_alg = 1u << 22;
         p.lp_rat = 1u << 31;
-        p.lp_alg = 1u << 31;
+        p.lp_alg = 1u << 30;
         p.sieve_A = 1u << 14;
-        p.maxbox = 1u << 22;
+        p.maxbox = 1u << 23;
     }
     return p;
 }

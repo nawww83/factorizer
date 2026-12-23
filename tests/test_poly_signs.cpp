@@ -75,6 +75,31 @@ static bool verify_relations(const PolyModel<T> &model, const FactorBase &fb,
 int main()
 {
     int fails = 0;
+    // 0. Автовыбор RLP по разрядности (если не задан GNFS_SQ_RLP) и
+    // параметры этапа 10 для 260..400 бит.
+    if (std::getenv("GNFS_SQ_RLP") == nullptr) {
+        if (sq_effective_rlp(sq_cfg(), 239) != 0
+            || sq_effective_rlp(sq_cfg(), 240) != 1) {
+            std::cout << "FAIL: sq_effective_rlp auto threshold\n";
+            ++fails;
+        }
+    }
+    {
+        const GnfsParams q270 = choose_params(270);
+        const GnfsParams q330 = choose_params(330);
+        const GnfsParams q400 = choose_params(400);
+        if (q270.d != 5 || q270.lp_rat != (1u << 29) || q270.lp_alg != (1u << 28)
+            || q270.maxbox != (1u << 22) || q330.d != 5
+            || q330.bound_rat != (1u << 21) || q330.bound_alg != (1u << 22)
+            || q330.lp_rat != (1u << 30) || q330.lp_alg != (1u << 29)
+            || q330.maxbox != (1u << 23) || q400.d != 6
+            || q400.lp_rat != (1u << 31) || q400.lp_alg != (1u << 30)
+            || q400.maxbox != (1u << 23)) {
+            std::cout << "FAIL: choose_params stage 10 ranges\n";
+            ++fails;
+        }
+    }
+
     // 1. Выбор полинома на фиксированном 128-битном полупростом.
     const T n128 = T::fromString("211855794068653264047145484883560078423");
     PolyModel<T> sel = select_polynomial(n128, 4, 16, nullptr);
@@ -122,7 +147,8 @@ int main()
                       << " bad_alg=" << bad_alg << "\n";
             ++fails;
         }
-        const size_t max_rlp = static_cast<size_t>(std::max(0, sq_cfg().rlp));
+        const int eff_rlp = sq_effective_rlp(sq_cfg(), n.bit_width());
+        const size_t max_rlp = static_cast<size_t>(std::max(0, eff_rlp));
         size_t bad_lp = 0;
         for (const auto &r : rels) {
             if (r.lp_rat.size() > max_rlp)
@@ -133,7 +159,7 @@ int main()
         }
         if (bad_lp) {
             std::cout << "FAIL: special-q lp_rat bad=" << bad_lp
-                      << " rlp=" << sq_cfg().rlp << "\n";
+                      << " rlp=" << eff_rlp << "\n";
             ++fails;
         }
     }

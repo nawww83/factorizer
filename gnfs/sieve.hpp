@@ -907,14 +907,15 @@ inline std::vector<u32> sq_primes(u32 lo, u32 hi)
 // Настройки special-q (переопределяются переменными окружения для замеров).
 struct SqCfg
 {
-    // Допустимое число больших простых в остатке (кроме q): 0 — классические
-    // 1-LP special-q, значение из GNFS_SQ_ALP / GNFS_SQ_RLP.
-    // Замер на 250 битах (ALP=RLP=1 и 0): при ALP=RLP=1 соотношение несёт
-    // 4 больших простых (q + по одному с каждой стороны), фильтр их почти не
-    // склеивает — 137 полных из 23 482 сырых (0.6%); при ALP=RLP=0 —
-    // 502 из 3 343 (15%). Поэтому по умолчанию ALP=RLP=0 на всех размерах.
+    // Допустимое число больших простых в остатке (кроме q): значение из
+    // GNFS_SQ_ALP / GNFS_SQ_RLP. Если GNFS_SQ_RLP не задан явно, для N
+    // разрядностью >= 240 бит включается rlp=1 (ALP остаётся 0), а для
+    // 210..239 бит — rlp=0 (см. ТЗ этапа 10: на полном прогоне парадокс дней
+    // рождения обеспечивает склейку через графовый фильтр, на маленьком окне
+    // одиночного 1-RLP не хватало пар).
     int alp = 0;
     int rlp = 0;
+    bool rlp_explicit = false;
     i64 amul = 128; // во сколько раз область special-q шире линейного решета
     // Предел числа ячеек (u,v) на поток. 0 — взять GnfsParams::maxbox
     // (он задаётся в choose_params); ненулевое — принудительно из
@@ -943,8 +944,10 @@ inline const SqCfg &sq_cfg()
         SqCfg c;
         if (const char *s = std::getenv("GNFS_SQ_ALP"))
             c.alp = std::atoi(s);
-        if (const char *s = std::getenv("GNFS_SQ_RLP"))
+        if (const char *s = std::getenv("GNFS_SQ_RLP")) {
             c.rlp = std::atoi(s);
+            c.rlp_explicit = true;
+        }
         if (const char *s = std::getenv("GNFS_SQ_AMUL"))
             c.amul = std::strtoll(s, nullptr, 10);
         if (const char *s = std::getenv("GNFS_SQ_MAXBOX"))
@@ -952,6 +955,22 @@ inline const SqCfg &sq_cfg()
         return c;
     }();
     return c;
+}
+
+// Автоматический порог RLP: явное GNFS_SQ_RLP всегда важнее; без него 1-LP
+// по рациональной стороне включается только на больших числах (>= 240 бит),
+// где объём сырых строк уже позволяет графовому фильтру склеивать пары.
+inline int sq_effective_alp(const SqCfg &cfg, u32 bits)
+{
+    (void)bits;
+    return cfg.alp;
+}
+
+inline int sq_effective_rlp(const SqCfg &cfg, u32 bits)
+{
+    if (cfg.rlp_explicit)
+        return cfg.rlp;
+    return bits >= 240 ? 1 : 0;
 }
 
 // Остаток x mod p по заранее посчитанной 1.0/p (double). Для |x| < 2^52
@@ -987,7 +1006,8 @@ class GnfsSieve
 public:
     GnfsSieve(const T &n, const PolyModel<T> &model, const GnfsParams &params,
               const FactorBase &fb)
-        : m_n(n), m_model(model), m_params(params), m_fb(fb), m_d(model.d)
+        : m_n(n), m_model(model), m_params(params), m_fb(fb), m_d(model.d),
+          m_bits(n.bit_width())
     {
         m_neg_coeffs = model.neg;
         if (m_neg_coeffs.size() != model.coeffs.size())
@@ -1131,6 +1151,7 @@ private:
     const GnfsParams &m_params;
     const FactorBase &m_fb;
     int m_d = 5;
+    u32 m_bits = 0;
 
     std::vector<long double> m_ld_coeffs;
     std::vector<bool> m_neg_coeffs;
@@ -1700,8 +1721,8 @@ private:
     static constexpr size_t kL1Size = 32768;
     static constexpr u32 kNone32 = 0xFFFFFFFFu;
 
-    int sq_alp() const { return sq_cfg().alp; }
-    int sq_rlp() const { return sq_cfg().rlp; }
+    int sq_alp() const { return sq_effective_alp(sq_cfg(), m_bits); }
+    int sq_rlp() const { return sq_effective_rlp(sq_cfg(), m_bits); }
 
     static u32 sq_mod(i64 x, u32 p)
     {

@@ -379,27 +379,38 @@ inline std::optional<LanczosResult> block_lanczos(
         if (pool.size() <= 1) {
             std::fill(image.begin(), image.end(), 0);
             for (size_t r = 0; r < n; ++r) {
+                if (r + 1 < n)
+                    __builtin_prefetch(rows[r + 1].data(), 0, 1);
                 const u64 w = v[r];
                 if (!w)
                     continue;
-                for (u32 c : rows[r])
-                    image[c] ^= w;
+                const u32 *cols = rows[r].data();
+                const size_t sz = rows[r].size();
+                for (size_t i = 0; i < sz; ++i)
+                    image[cols[i]] ^= w;
             }
             return;
         }
         // Параллельно по полосам строк, у каждого потока свой буфер.
+        // Границы полос выравниваем по 8 строкам (64 байта out[r]), чтобы
+        // соседние потоки не писали в одну кэш-линию (false sharing).
         for (auto &p : parts)
             std::fill(p.begin(), p.end(), 0);
         pool.run([&](u32 t) {
             auto &img = parts[t];
-            const size_t lo = n * t / pool.size();
-            const size_t hi = n * (t + 1) / pool.size();
+            size_t lo = (n * t / pool.size()) & ~size_t{7};
+            size_t hi = (t + 1 == pool.size()) ? n
+                                               : ((n * (t + 1) / pool.size()) & ~size_t{7});
             for (size_t r = lo; r < hi; ++r) {
+                if (r + 1 < hi)
+                    __builtin_prefetch(rows[r + 1].data(), 0, 1);
                 const u64 w = v[r];
                 if (!w)
                     continue;
-                for (u32 c : rows[r])
-                    img[c] ^= w;
+                const u32 *cols = rows[r].data();
+                const size_t sz = rows[r].size();
+                for (size_t i = 0; i < sz; ++i)
+                    img[cols[i]] ^= w;
             }
         });
         std::fill(image.begin(), image.end(), 0);
@@ -412,20 +423,30 @@ inline std::optional<LanczosResult> block_lanczos(
         // out[r] = XOR image[c] по столбцам строки r.
         if (pool.size() <= 1) {
             for (size_t r = 0; r < n; ++r) {
+                if (r + 1 < n)
+                    __builtin_prefetch(rows[r + 1].data(), 0, 1);
                 u64 acc = 0;
-                for (u32 c : rows[r])
-                    acc ^= image[c];
+                const u32 *cols = rows[r].data();
+                const size_t sz = rows[r].size();
+                for (size_t i = 0; i < sz; ++i)
+                    acc ^= image[cols[i]];
                 out[r] = acc;
             }
             return;
         }
         pool.run([&](u32 t) {
-            const size_t lo = n * t / pool.size();
-            const size_t hi = n * (t + 1) / pool.size();
+            const size_t lo = (n * t / pool.size()) & ~size_t{7};
+            const size_t hi = (t + 1 == pool.size())
+                                  ? n
+                                  : ((n * (t + 1) / pool.size()) & ~size_t{7});
             for (size_t r = lo; r < hi; ++r) {
+                if (r + 1 < hi)
+                    __builtin_prefetch(rows[r + 1].data(), 0, 1);
                 u64 acc = 0;
-                for (u32 c : rows[r])
-                    acc ^= image[c];
+                const u32 *cols = rows[r].data();
+                const size_t sz = rows[r].size();
+                for (size_t i = 0; i < sz; ++i)
+                    acc ^= image[cols[i]];
                 out[r] = acc;
             }
         });
