@@ -826,10 +826,11 @@ inline GnfsParams choose_params(u32 bits)
     } else if (bits <= 380) {
         p.d = 5;
         p.bound_rat = 1u << 20;
-        p.bound_alg = 1u << 20;
+        p.bound_alg = 1u << 21;
         p.lp_rat = 1u << 30;
         p.lp_alg = 1u << 31;
         p.sieve_A = 1u << 14;
+        p.maxbox = 1u << 22;
     } else {
         p.d = 6;
         p.bound_rat = 1u << 20;
@@ -837,6 +838,7 @@ inline GnfsParams choose_params(u32 bits)
         p.lp_rat = 1u << 31;
         p.lp_alg = 1u << 31;
         p.sieve_A = 1u << 14;
+        p.maxbox = 1u << 22;
     }
     return p;
 }

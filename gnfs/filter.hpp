@@ -685,18 +685,32 @@ private:
             const u32 slot = top.second;
             m_adj.clear_in_heap(slot);
 
-            // Берём две первые живые строки. Мёртвые удаляем из начала
-            // очереди, а взятые r1/r2 после склейки умрут, поэтому их можно
-            // удалить окончательно — просмотр остаётся амортизированно O(1).
+            // Берём две живые строки с как можно меньшим числом LP: при
+            // включённых 1LP/2LP склейка «гладкой» строки (один LP) с
+            // многоперовой не даёт полной строки, хотя две гладкие дали бы
+            // её сразу. Просматриваем ограниченное окно списка, чтобы не
+            // терять амортизированную O(1) на длинных очередях.
             auto choose = [&](u32 s) -> std::optional<u32> {
-                while (m_adj.len(s) > 0) {
+                u32 tmp[16];
+                int nt = 0;
+                while (m_adj.len(s) > 0 && nt < 16) {
                     const u32 id = m_adj.front(s);
                     m_adj.pop_front(s);
                     if (!m_alive[id] || row_lps_size(id) > kMaxRowLps)
                         continue;
-                    return id;
+                    tmp[nt++] = id;
                 }
-                return std::nullopt;
+                if (nt == 0)
+                    return std::nullopt;
+                int best = 0;
+                for (int k = 1; k < nt; ++k)
+                    if (row_lps_size(tmp[k]) < row_lps_size(tmp[best]))
+                        best = k;
+                const u32 chosen = tmp[best];
+                for (int k = nt - 1; k >= 0; --k)
+                    if (k != best)
+                        m_adj.push_front(s, tmp[k]);
+                return chosen;
             };
             const auto c1 = choose(slot);
             if (!c1)

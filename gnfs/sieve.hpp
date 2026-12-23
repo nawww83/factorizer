@@ -1538,12 +1538,21 @@ private:
         // Перекос области тот же, что у линейного решета: |a| ~ skew*|b|.
         const double skew = (m_model.skew > 0.0) ? m_model.skew : 1.0;
         const double skew_sqrt = std::sqrt(skew);
+        // Приведённый базис идеала растёт как sqrt(q), поэтому фиксированный
+        // предел A_lim с ростом q отсекал всё большую долю области: число
+        // точек на идеал падало как ~1/q, и идеалы переставали склеиваться в
+        // фильтре. Расширяем предел вместе с q (с запасом 1.25), а число ячеек
+        // на один q по-прежнему ограничивает maxbox.
+        const double q_growth = std::sqrt(
+            std::max(1.0, static_cast<double>(q)
+                              / static_cast<double>(std::max<u32>(1u, m_params.bound_alg))));
+        const double adapt = 1.25 * q_growth;
         const i64 A_lim = static_cast<i64>(
             static_cast<double>(m_params.sieve_A)
-            * static_cast<double>(std::max<i64>(1, sq_cfg().amul)) * skew_sqrt);
+            * static_cast<double>(std::max<i64>(1, sq_cfg().amul)) * skew_sqrt * adapt);
         const i64 B_lim = static_cast<i64>(
             static_cast<double>(m_params.sieve_A)
-            * static_cast<double>(std::max<i64>(1, sq_cfg().amul)) / skew_sqrt);
+            * static_cast<double>(std::max<i64>(1, sq_cfg().amul)) / skew_sqrt * adapt);
         const auto iabs = [](i64 x) { return x < 0 ? -x : x; };
         // Балансировка (U,V) по длинам векторов приведённого базиса с учётом
         // перекоса: L = max(|a|/sqrt(skew), |b|*sqrt(skew)). Раньше брался один
@@ -1679,12 +1688,13 @@ private:
             const u32 r = m_rat_m_mod[i];
             const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
             const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            ctx.cong_rat[i] = sq_make_cong(p, c1, c2, Du, Dv);
+            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
             if (p < kL1Size) {
+                ctx.cong_rat[i] = sc;
                 ctx.small_tests.push_back({i, p, c1, c2, 0});
                 continue;
             }
-            sq_enum_cong(ctx.cong_rat[i], u_lo, u_hi, v_lo, v_hi,
+            sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
                           [&](i64 u, i64 v) { push_big(u, v, (0u << kTagShift) | i); });
         }
         for (u32 i = 0; i < m_fb.alg.size(); ++i) {
@@ -1698,12 +1708,13 @@ private:
             const u32 c2 = (r == kProjectiveRoot)
                                ? sq_mod(B.b2, p)
                                : sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            ctx.cong_alg[i] = sq_make_cong(p, c1, c2, Du, Dv);
+            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
             if (p < kL1Size) {
+                ctx.cong_alg[i] = sc;
                 ctx.small_tests.push_back({i, p, c1, c2, 1});
                 continue;
             }
-            sq_enum_cong(ctx.cong_alg[i], u_lo, u_hi, v_lo, v_hi,
+            sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
                           [&](i64 u, i64 v) { push_big(u, v, (1u << kTagShift) | i); });
         }
         for (size_t k = 0; k < m_fb.pp_rat.size(); ++k) {
@@ -1711,10 +1722,12 @@ private:
             const u32 r = m_pp_rat_mod[k];
             const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
             const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            ctx.cong_pp_rat[k] = sq_make_cong(p, c1, c2, Du, Dv);
-            if (p < kL1Size)
+            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
+            if (p < kL1Size) {
+                ctx.cong_pp_rat[k] = sc;
                 continue;
-            sq_enum_cong(ctx.cong_pp_rat[k], u_lo, u_hi, v_lo, v_hi,
+            }
+            sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
                           [&](i64 u, i64 v) { push_big(u, v, (2u << kTagShift) | static_cast<u32>(k)); });
         }
         for (size_t k = 0; k < m_fb.pp_alg.size(); ++k) {
@@ -1722,10 +1735,12 @@ private:
             const u32 r = m_fb.pp_alg[k].root;
             const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
             const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            ctx.cong_pp_alg[k] = sq_make_cong(p, c1, c2, Du, Dv);
-            if (p < kL1Size)
+            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
+            if (p < kL1Size) {
+                ctx.cong_pp_alg[k] = sc;
                 continue;
-            sq_enum_cong(ctx.cong_pp_alg[k], u_lo, u_hi, v_lo, v_hi,
+            }
+            sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
                           [&](i64 u, i64 v) { push_big(u, v, (3u << kTagShift) | static_cast<u32>(k)); });
         }
 
