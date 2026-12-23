@@ -666,15 +666,21 @@ inline long double to_long_double_u(const T &v)
 // Используются только для знаков вложений, поэтому абсолютной точности не
 // требуется: важно лишь правильно определить знак a - b*alpha_i.
 template <typename T>
-inline std::vector<long double> real_roots_ld(const std::vector<T> &coeffs)
+inline std::vector<long double> real_roots_ld(const std::vector<T> &coeffs,
+                                              const std::vector<bool> &neg = {})
 {
     std::vector<long double> out;
     const int d = static_cast<int>(coeffs.size()) - 1;
     if (d < 1)
         return out;
     std::vector<long double> c(static_cast<size_t>(d) + 1, 0.0L);
-    for (int i = 0; i <= d; ++i)
-        c[static_cast<size_t>(i)] = to_long_double_u(coeffs[static_cast<size_t>(i)]);
+    for (int i = 0; i <= d; ++i) {
+        long double v = to_long_double_u(coeffs[static_cast<size_t>(i)]);
+        if (!neg.empty() && static_cast<size_t>(i) < neg.size()
+            && neg[static_cast<size_t>(i)])
+            v = -v;
+        c[static_cast<size_t>(i)] = v;
+    }
     const long double lead = c[static_cast<size_t>(d)];
     if (!(lead > 0.0L))
         return out;
@@ -883,7 +889,10 @@ struct PolyModel
 {
     int d = 5;
     T m;
-    std::vector<T> coeffs; // coeffs[i] * x^i, coeffs[d] = c_d (обычно 1)
+    std::vector<T> coeffs; // |c_i| в coeffs[i] * x^i, coeffs[d] = |c_d|
+    // Знаки коэффициентов: neg[i] == true означает c_i < 0.
+    // Для ведущего коэффициента neg[d] всегда false.
+    std::vector<bool> neg;
     // Действительные корни f (по возрастанию). Нужны для знаковых характеров:
     // квадрат в Z[alpha] обязан быть положительным при каждом действительном
     // вложении.
@@ -895,9 +904,27 @@ struct PolyModel
     bool non_monic() const { return coeffs.size() > 1 && coeffs.back() != T(1); }
 };
 
-// Значение однородного полинома F(a,b) = sum c_i a^i b^(d-i).
+// Знаковый коэффициент по модулю p: (c_i mod p) в [0,p).
 template <typename T>
-inline T eval_homogeneous(const std::vector<T> &coeffs, int64_t a, uint32_t b, bool &neg)
+inline u32 coeff_mod_u32(const std::vector<T> &coeffs, const std::vector<bool> &neg,
+                         size_t i, u32 p)
+{
+    u32 r = ::bignum::ops::rem_u32(coeffs[i], p);
+    if (!neg.empty() && i < neg.size() && neg[i] && r != 0)
+        return p - r;
+    return r;
+}
+
+template <typename T>
+inline u32 coeff_mod_u32(const PolyModel<T> &model, size_t i, u32 p)
+{
+    return coeff_mod_u32(model.coeffs, model.neg, i, p);
+}
+
+template <typename T>
+inline T eval_homogeneous_signed(const std::vector<T> &coeffs,
+                                 const std::vector<bool> &neg, int64_t a, uint32_t b,
+                                 bool &neg_out)
 {
     const int d = static_cast<int>(coeffs.size()) - 1;
     T pos(0), negv(0);
@@ -910,18 +937,30 @@ inline T eval_homogeneous(const std::vector<T> &coeffs, int64_t a, uint32_t b, b
         T bp(1);
         for (int k = 0; k < d - i; ++k)
             bp = bp * T(b);
-        T term = coeffs[i] * ap * bp;
-        if (a_neg && (i & 1))
+        const T term = coeffs[static_cast<size_t>(i)] * ap * bp;
+        bool term_neg = (a_neg && (i & 1));
+        if (!neg.empty() && static_cast<size_t>(i) < neg.size() && neg[static_cast<size_t>(i)])
+            term_neg = !term_neg;
+        if (term_neg)
             negv = negv + term;
         else
             pos = pos + term;
     }
     if (pos >= negv) {
-        neg = false;
+        neg_out = false;
         return pos - negv;
     }
-    neg = true;
+    neg_out = true;
     return negv - pos;
+}
+
+// Значение однородного полинома F(a,b) = sum c_i a^i b^(d-i) для
+// неотрицательных коэффициентов (совместимость).
+template <typename T>
+inline T eval_homogeneous(const std::vector<T> &coeffs, int64_t a, uint32_t b, bool &neg)
+{
+    static const std::vector<bool> empty;
+    return eval_homogeneous_signed(coeffs, empty, a, b, neg);
 }
 
 // α(f) Альберта—Мёрфи: поправка на делимость значений полинома малыми
@@ -934,7 +973,8 @@ inline T eval_homogeneous(const std::vector<T> &coeffs, int64_t a, uint32_t b, b
 // заметный отрицательный вклад. Отрицательная alpha означает, что полином
 // лучше среднего.
 template <typename T>
-inline double poly_alpha(const std::vector<T> &coeffs, u32 pmax = 64)
+inline double poly_alpha(const std::vector<T> &coeffs, u32 pmax = 256,
+                         const std::vector<bool> &neg = {})
 {
     double alpha = 0.0;
     std::vector<u32> cm(coeffs.size());
@@ -948,7 +988,7 @@ inline double poly_alpha(const std::vector<T> &coeffs, u32 pmax = 64)
         if (!is_p)
             continue;
         for (size_t i = 0; i < coeffs.size(); ++i)
-            cm[i] = ::bignum::ops::rem_u32(coeffs[i], p);
+            cm[i] = coeff_mod_u32(coeffs, neg, i, p);
         u32 roots = 0;
         for (u32 x = 0; x < p; ++x) {
             u64 v = 0;
@@ -973,10 +1013,15 @@ inline double poly_alpha(const std::vector<T> &coeffs, u32 pmax = 64)
 // именно средний размер нормы (а не граничный максимум) определяет долю
 // гладких значений. alpha(f) добавляется к метрике отдельно.
 template <typename T>
-inline double sample_norm_bits(const std::vector<T> &coeffs, double skew, u32 sample_scale)
+inline double sample_norm_bits(const std::vector<T> &coeffs, double skew, u32 sample_scale,
+                               const std::vector<bool> &neg = {})
 {
-    const double B = std::ldexp(1.0, static_cast<int>(sample_scale));
-    const double A = skew * B;
+    // Сохраняем площадь области A*B = 2^(2*sample_scale), как в драйвере
+    // решета: A = sqrt(skew)*scale, B = scale/sqrt(skew).
+    const double area_scale = std::ldexp(1.0, static_cast<int>(sample_scale));
+    const double sq_skew = std::sqrt(std::max(1e-9, skew));
+    const double B = area_scale / sq_skew;
+    const double A = area_scale * sq_skew;
     constexpr int kSamples = 96;
     double sum = 0.0;
     for (int t = 0; t < kSamples; ++t) {
@@ -988,20 +1033,20 @@ inline double sample_norm_bits(const std::vector<T> &coeffs, double skew, u32 sa
         int64_t a = static_cast<int64_t>((2.0 * fa - 1.0) * A);
         if (a == 0)
             a = 1;
-        bool neg = false;
-        const T v = eval_homogeneous(coeffs, a, static_cast<uint32_t>(b), neg);
+        bool neg_out = false;
+        const T v = eval_homogeneous_signed(coeffs, neg, a,
+                                            static_cast<uint32_t>(b), neg_out);
         sum += static_cast<double>(v.bit_width());
     }
     return sum / kSamples;
 }
 
-// Оптимальный перекос области A/B: минимизирует максимум |c_i| s^i (вклад
-// каждого члена нормы при |a| ~ s*|b|). Стандартная формула
-// s = (c_0/c_d)^(1/d) предполагает «типичные» c_i; для base-m полинома все
-// промежуточные коэффициенты ~m, и optimum оказывается ≈1. Сетка по s
-// логарифмическая, шаг 2^(1/16), диапазон [1, cap].
+// Оптимальный перекос области A/B = s при фиксированной площади области:
+// |a| ~ sqrt(s)*scale, |b| ~ scale/sqrt(s), поэтому вклад члена нормы
+// |c_i| a^i b^(d-i) пропорционален |c_i| s^(i - d/2). Минимизируем максимум
+// этого выражения по логарифмической сетке s с шагом 2^(1/16).
 template <typename T>
-inline double optimal_skew(const std::vector<T> &coeffs, double cap = 64.0)
+inline double optimal_skew(const std::vector<T> &coeffs, double cap = 4096.0)
 {
     const size_t n = coeffs.size();
     std::vector<long double> lc(n);
@@ -1017,8 +1062,11 @@ inline double optimal_skew(const std::vector<T> &coeffs, double cap = 64.0)
     for (int t = 0; t <= steps; ++t) {
         const long double s = std::exp2(static_cast<long double>(t) / 16.0L);
         long double mx = -1e300L;
+        const long double ls = std::log(s);
+        const long double half_d = static_cast<long double>(n - 1) / 2.0L;
         for (size_t i = 0; i < n; ++i) {
-            const long double v = lc[i] + static_cast<long double>(i) * std::log(s);
+            const long double v =
+                lc[i] + (static_cast<long double>(i) - half_d) * ls;
             if (v > mx)
                 mx = v;
         }
@@ -1031,6 +1079,326 @@ inline double optimal_skew(const std::vector<T> &coeffs, double cap = 64.0)
 }
 
 template <typename T>
+inline void consider_poly_candidate(const T &m, std::vector<T> &&coeffs,
+                                    std::vector<bool> &&neg, int d, u32 sample_scale,
+                                    double forced_skew, PolyModel<T> &best, double &best_score,
+                                    bool &found)
+{
+    if (coeffs.size() != static_cast<size_t>(d) + 1)
+        return;
+    if (coeffs.back().is_zero())
+        return;
+    if (neg.size() != coeffs.size())
+        neg.assign(coeffs.size(), false);
+    neg[static_cast<size_t>(d)] = false;
+    const double alpha = poly_alpha(coeffs, 256, neg);
+    double skew = optimal_skew(coeffs, 4096.0);
+    if (forced_skew > 0.0)
+        skew = forced_skew;
+    const double bits = sample_norm_bits(coeffs, skew, sample_scale, neg);
+    const double score = bits + alpha / std::numbers::ln2;
+    if (score < best_score) {
+        best_score = score;
+        best.d = d;
+        best.m = m;
+        best.coeffs = std::move(coeffs);
+        best.neg = std::move(neg);
+        best.alpha = alpha;
+        best.skew = skew;
+        found = true;
+    }
+}
+
+// Сбалансированное разложение n по основанию m:
+// n = sum c_i m^i, |c_i| <= m/2, знаки хранятся в neg.
+template <typename T>
+inline bool balanced_base_m(const T &n, const T &m, int d, std::vector<T> &coeffs,
+                            std::vector<bool> &neg)
+{
+    if (d < 1 || m <= T(2))
+        return false;
+    coeffs.assign(static_cast<size_t>(d) + 1, T(0));
+    neg.assign(static_cast<size_t>(d) + 1, false);
+    T temp = n;
+    for (int i = 0; i < d; ++i) {
+        T q = ::bignum::ops::div_q(temp, m);
+        T r = temp - q * m;
+        if (r + r > m) {
+            coeffs[static_cast<size_t>(i)] = m - r;
+            neg[static_cast<size_t>(i)] = true;
+            q = q + T(1);
+        } else {
+            coeffs[static_cast<size_t>(i)] = r;
+            neg[static_cast<size_t>(i)] = false;
+        }
+        temp = q;
+    }
+    coeffs[static_cast<size_t>(d)] = temp;
+    neg[static_cast<size_t>(d)] = false;
+    return true;
+}
+
+// Сдвиг полинома f(x) -> f(x + k), m -> m - k (f(m)=n сохраняется).
+template <typename T>
+inline bool translate_poly(const std::vector<T> &coeffs, const std::vector<bool> &neg,
+                           i64 k, std::vector<T> &out_coeffs, std::vector<bool> &out_neg)
+{
+    const int d = static_cast<int>(coeffs.size()) - 1;
+    if (d < 0)
+        return false;
+    static const u64 binom[8][8] = {
+        {1, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 0, 0, 0},
+        {1, 2, 1, 0, 0, 0, 0, 0}, {1, 3, 3, 1, 0, 0, 0, 0},
+        {1, 4, 6, 4, 1, 0, 0, 0}, {1, 5, 10, 10, 5, 1, 0, 0},
+        {1, 6, 15, 20, 15, 6, 1, 0}, {1, 7, 21, 35, 35, 21, 7, 1},
+    };
+    if (d > 7)
+        return false;
+    out_coeffs.assign(coeffs.size(), T(0));
+    out_neg.assign(coeffs.size(), false);
+    const u64 ak = static_cast<u64>(k < 0 ? -k : k);
+    u64 pw[8];
+    pw[0] = 1;
+    for (int i = 1; i <= d; ++i)
+        pw[i] = pw[i - 1] * ak;
+    for (int j = 0; j <= d; ++j) {
+        T pos(0), nv(0);
+        for (int i = j; i <= d; ++i) {
+            const u64 mult = binom[i][j] * pw[i - j];
+            T term = coeffs[static_cast<size_t>(i)] * T(mult);
+            bool term_neg = (!neg.empty() && static_cast<size_t>(i) < neg.size()
+                             && neg[static_cast<size_t>(i)]);
+            if (k < 0 && ((i - j) & 1))
+                term_neg = !term_neg;
+            if (term_neg)
+                nv = nv + term;
+            else
+                pos = pos + term;
+        }
+        if (pos >= nv) {
+            out_coeffs[static_cast<size_t>(j)] = pos - nv;
+            out_neg[static_cast<size_t>(j)] = false;
+        } else {
+            out_coeffs[static_cast<size_t>(j)] = nv - pos;
+            out_neg[static_cast<size_t>(j)] = true;
+        }
+    }
+    out_neg[static_cast<size_t>(d)] = false;
+    return true;
+}
+
+// Stage 1 выбора полинома по Клейнжунгу: гладкий c_d, CRT-корни
+// c_d*m^d == n (mod p_1...p_k), выравнивание m по CRT и сбалансированное
+// разложение n по основанию m. Полный LLL-поиск не используется, но такой
+// перебор уже находит полиномы с c_{d-1}, c_{d-2} << m и skew > 1.
+template <typename T>
+inline void search_kleinjung_polys(const T &n, int d, u32 sample_scale,
+                                   const std::vector<u64> &leads, double forced_skew,
+                                   PolyModel<T> &best, double &best_score, bool &found)
+{
+    if (d < 2)
+        return;
+    const auto all_primes = ::u128::utils::primes(100);
+    for (u64 lead : leads) {
+        if (stop_requested())
+            return;
+        if (lead == 0 || lead > 0xFFFFFFFFull)
+            continue;
+        const T m_hi = integer_root(::bignum::ops::div_q(n, T(lead)), static_cast<u32>(d));
+        T m_lo = integer_root(::bignum::ops::div_q(n, T(lead + 1)), static_cast<u32>(d));
+        m_lo = m_lo + T(1);
+        if (m_lo > m_hi)
+            continue;
+        const T span = m_hi - m_lo;
+        if (span < T(2))
+            continue;
+        const long double span_ld = to_long_double_u(span);
+        if (span_ld < 7429.0L) // меньше произведения трёх минимальных p_j
+            continue;
+        long double target = span_ld / 32.0L;
+        const long double max_m = 97.0L * 89.0L * 83.0L * 79.0L;
+        if (target > max_m)
+            target = max_m;
+        if (target < 7429.0L)
+            target = 7429.0L;
+
+        // Кандидаты p в [17,100], p не делит lead и уравнение
+        // lead*x^d == n (mod p) разрешимо.
+        struct PR
+        {
+            u32 p;
+            std::vector<u32> roots;
+        };
+        std::vector<PR> cand;
+        for (u32 p : all_primes) {
+            if (p < 17 || p > 100)
+                continue;
+            if (lead % p == 0)
+                continue;
+            std::vector<u32> fc(static_cast<size_t>(d) + 1, 0);
+            fc[static_cast<size_t>(d)] = static_cast<u32>(lead % p);
+            fc[0] = static_cast<u32>((p - (n.mod_u64(p) % p)) % p);
+            auto rts = poly_roots_mod_p(fc, p);
+            if (!rts.empty())
+                cand.push_back({p, std::move(rts)});
+        }
+        std::vector<int> best_idx;
+        long double best_diff = 1e300L;
+        const int nc = static_cast<int>(cand.size());
+        auto try_combo = [&](const std::vector<int> &idx) {
+            u64 prod = 1;
+            size_t rp = 1;
+            for (int ii : idx) {
+                prod *= cand[static_cast<size_t>(ii)].p;
+                rp *= cand[static_cast<size_t>(ii)].roots.size();
+                if (prod > 0xFFFFFFFFull || rp > 256)
+                    return;
+            }
+            if (static_cast<long double>(prod) > span_ld * 2.0L)
+                return;
+            const long double dl =
+                std::fabs(std::log(static_cast<long double>(prod)) - std::log(target));
+            if (dl < best_diff) {
+                best_diff = dl;
+                best_idx = idx;
+            }
+        };
+        if (nc >= 3) {
+            for (int a = 0; a < nc; ++a)
+                for (int b = a + 1; b < nc; ++b)
+                    for (int c = b + 1; c < nc; ++c) {
+                        try_combo({a, b, c});
+                        for (int e = c + 1; e < nc; ++e)
+                            try_combo({a, b, c, e});
+                    }
+        }
+        if (best_idx.empty()) {
+            // Запасной вариант для малых разрядностей/малых окон.
+            for (int i = 0; i < nc && static_cast<int>(best_idx.size()) < 4; ++i)
+                best_idx.push_back(i);
+        }
+        if (best_idx.empty())
+            continue;
+        std::vector<PR> chosen;
+        chosen.reserve(best_idx.size());
+        for (int ii : best_idx)
+            chosen.push_back(cand[static_cast<size_t>(ii)]);
+
+        // CRT: все комбинации корней r (mod M).
+        std::vector<std::pair<u64, u64>> crt = {{0, 1}};
+        for (const auto &c : chosen) {
+            std::vector<std::pair<u64, u64>> next;
+            const u64 M = crt.empty() ? 1 : crt[0].second;
+            const u32 p = c.p;
+            const u64 invM = inv_mod64(M % p, p);
+            next.reserve(crt.size() * c.roots.size());
+            for (const auto &rm : crt) {
+                const u64 r = rm.first;
+                for (u32 rp : c.roots) {
+                    const u64 diff = (rp + p - static_cast<u32>(r % p)) % p;
+                    const u64 t = diff * invM % p;
+                    next.push_back({r + M * t, M * p});
+                }
+            }
+            crt.swap(next);
+        }
+
+        auto eval_candidate_m = [&](const T &m) {
+            if (m <= T(2))
+                return;
+            std::vector<T> coeffs;
+            std::vector<bool> neg;
+            if (!balanced_base_m(n, m, d, coeffs, neg))
+                return;
+            if (coeffs.back() != T(lead))
+                return;
+            const T cprev = coeffs[static_cast<size_t>(d - 1)];
+            consider_poly_candidate(m, std::vector<T>(coeffs), std::vector<bool>(neg), d,
+                                    sample_scale, forced_skew, best, best_score, found);
+            if (cprev + cprev > m) {
+                const T m1 = m + T(1);
+                std::vector<T> c2;
+                std::vector<bool> n2;
+                if (balanced_base_m(n, m1, d, c2, n2) && c2.back() == T(lead))
+                    consider_poly_candidate(m1, std::move(c2), std::move(n2), d, sample_scale,
+                                            forced_skew, best, best_score, found);
+            }
+        };
+        for (const auto &rm : crt) {
+            if (stop_requested())
+                return;
+            const u64 r = rm.first;
+            const u64 M = rm.second;
+            if (M == 0)
+                continue;
+            // Выравниваем вниз, чтобы m0 попал в окно [m_lo, m_hi], где
+            // старший коэффициент равен lead.
+            const u64 rem = m_hi.mod_u64(M);
+            const u64 delta = (rem + M - (r % M)) % M;
+            const T m0 = (m_hi >= T(delta)) ? (m_hi - T(delta)) : m_hi;
+            for (int ts = -32; ts <= 32; ++ts) {
+                T m;
+                if (ts < 0) {
+                    const T off = T(M * static_cast<u64>(-ts));
+                    if (m0 <= off)
+                        continue;
+                    m = m0 - off;
+                } else {
+                    m = m0 + T(M * static_cast<u64>(ts));
+                }
+                eval_candidate_m(m);
+            }
+        }
+
+        // Дополнительное равномерное сканирование окна m: при смене m на
+        // window/(samples+1) старшие цифры сбалансированного разложения
+        // пробегают диапазон значений, что позволяет найти более сильный
+        // перекос, чем одни только CRT-сдвиги.
+        const int kUniform = [] {
+            if (const char *e = std::getenv("GNFS_POLY_SAMPLES"))
+                return std::max(0, std::atoi(e));
+            return 512;
+        }();
+        if (kUniform > 0 && span_ld >= static_cast<long double>(kUniform)) {
+            const T step = ::bignum::ops::div_q(span, T(static_cast<u64>(kUniform + 1)));
+            if (!step.is_zero()) {
+                for (int c = 1; c <= kUniform; ++c) {
+                    if ((c & 0x3F) == 0 && stop_requested())
+                        return;
+                    const T m = m_lo + step * T(static_cast<u64>(c));
+                    eval_candidate_m(m);
+                }
+            }
+        }
+    }
+
+    // Локальный поиск сдвига корня для лучшего найденного полинома.
+    if (found && !stop_requested()) {
+        const std::vector<T> orig_c = best.coeffs;
+        const std::vector<bool> orig_n = best.neg;
+        const T orig_m = best.m;
+        for (i64 k = -16; k <= 16; ++k) {
+            if (k == 0)
+                continue;
+            std::vector<T> tc;
+            std::vector<bool> tn;
+            if (!translate_poly(orig_c, orig_n, k, tc, tn))
+                continue;
+            T nm;
+            if (k > 0) {
+                if (orig_m <= T(static_cast<u64>(k)))
+                    continue;
+                nm = orig_m - T(static_cast<u64>(k));
+            } else {
+                nm = orig_m + T(static_cast<u64>(-k));
+            }
+            consider_poly_candidate(nm, std::move(tc), std::move(tn), d, sample_scale, forced_skew,
+                                    best, best_score, found);
+        }
+    }
+}
+
+template <typename T>
 inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
                                       std::function<void(const std::string &)> status_cb)
 {
@@ -1039,15 +1407,17 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     bool found = false;
     double best_score = 1e300;
     const u32 dd = static_cast<u32>(std::max(1, d));
+    double forced_skew = 0.0;
+    if (const char *e = std::getenv("GNFS_SKEW"))
+        forced_skew = std::atof(e);
 
-    // Неунитарные c_d дают более отрицательную alpha(f) за счёт проективных
-    // корней по p | c_d и уменьшают m (коэффициенты ~ (N/c_d)^(1/d)).
-    // Гладкие c_d (произведения малых простых) выгоднее: при том же размере
-    // коэффициентов они добавляют проективные корни, а при увеличении c_d
-    // растёт и число простых с проективным корнем. Список можно
-    // переопределить через GNFS_POLY_LEADS.
-    std::vector<u64> leads = {1, 2, 4, 6, 30030, 510510, 9699690};
+    // Гладкие ведущие коэффициенты для Stage 1 Клейнжунга.
+    std::vector<u64> leads = {60, 120, 360, 840, 2520, 5040, 15120, 30030,
+                              60060, 120120, 240240, 360360, 720720, 1441440,
+                              510510, 9699690};
+    bool leads_overridden = false;
     if (const char *e = std::getenv("GNFS_POLY_LEADS")) {
+        leads_overridden = true;
         leads.clear();
         const char *p = e;
         while (*p) {
@@ -1069,37 +1439,37 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
         return 16384;
     }();
 
-    for (u64 lead : leads) {
+    search_kleinjung_polys(n, d, sample_scale, leads, forced_skew, best, best_score, found);
+
+    // Небольшой резервный перебор классических base-m полиномов (и/или
+    // принудительно заданных GNFS_POLY_LEADS): некоторые малые c_d всё ещё
+    // могут выигрывать по score на малых разрядностях.
+    std::vector<u64> base_leads = leads_overridden ? leads : std::vector<u64>{1, 2, 4, 6};
+    const int kLegacy = std::min(kPerLead, 2048);
+    for (u64 lead : base_leads) {
         if (stop_requested())
             break;
-        // m: lead*m^d <= n < (lead+1)*m^d.
         T m_hi = integer_root(::bignum::ops::div_q(n, T(lead)), dd);
         T m_lo = integer_root(::bignum::ops::div_q(n, T(lead + 1)), dd);
         m_lo = m_lo + T(1);
         if (m_lo > m_hi)
             m_lo = m_hi;
         const T span = (m_hi > m_lo) ? (m_hi - m_lo) : T(0);
-        int ncount = kPerLead;
-        if (!span.is_zero() && span < T(static_cast<u64>(kPerLead - 1))) {
-            // Узкое окно (большой c_d): перебираем каждое m, а не одно и то
-            // же значение с шагом 0.
+        int ncount = kLegacy;
+        if (!span.is_zero() && span < T(static_cast<u64>(kLegacy - 1)))
             ncount = static_cast<int>(span.to_u64()) + 1;
-        }
         const T step =
             span.is_zero()
                 ? T(0)
                 : ::bignum::ops::div_q(span, T(ncount > 1 ? ncount - 1 : 1));
-
         for (int c = 0; c < ncount; ++c) {
             if (stop_requested())
                 break;
             T m = span.is_zero() ? m_hi : (m_lo + step * T(static_cast<u64>(c)));
             if (m <= T(2))
                 continue;
-
-            // Цифры n по основанию m (младшие сначала).
             std::vector<T> coeffs;
-            coeffs.reserve(d + 1);
+            coeffs.reserve(static_cast<size_t>(d) + 1);
             T temp = n;
             for (int i = 0; i < d; ++i) {
                 T q = ::bignum::ops::div_q(temp, m);
@@ -1109,33 +1479,17 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
             }
             coeffs.push_back(temp);
             if (coeffs.back() != T(lead))
-                continue; // окно m не попало в этот старший коэффициент
-
-            // alpha(f) от перекоса не зависит; перекос выбираем по минимуму
-            // максимального члена нормы.
-            const double alpha = poly_alpha(coeffs, 64);
-            double best_skew = optimal_skew(coeffs);
-            double forced_skew = 0.0;
-            if (const char *e = std::getenv("GNFS_SKEW"))
-                forced_skew = std::atof(e);
-            if (forced_skew > 0.0)
-                best_skew = forced_skew;
-            const double best_bits = sample_norm_bits(coeffs, best_skew, sample_scale);
-            const double score = best_bits + alpha / std::numbers::ln2;
-            if (score < best_score) {
-                best_score = score;
-                best.d = d;
-                best.m = m;
-                best.coeffs = std::move(coeffs);
-                best.alpha = alpha;
-                best.skew = best_skew;
-                found = true;
-            }
+                continue;
+            std::vector<bool> neg(coeffs.size(), false);
+            consider_poly_candidate(m, std::move(coeffs), std::move(neg), d, sample_scale,
+                                    forced_skew, best, best_score, found);
         }
     }
     if (!found)
         return best;
-    best.real_roots = real_roots_ld(best.coeffs);
+    if (best.neg.size() != best.coeffs.size())
+        best.neg.assign(best.coeffs.size(), false);
+    best.real_roots = real_roots_ld(best.coeffs, best.neg);
     if (status_cb) {
         std::string s = "GNFS: полином d=" + std::to_string(d) + ", c_d="
                         + best.coeffs.back().toString() + ", m=" + best.m.toString()
@@ -1143,8 +1497,13 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
                         + std::to_string(static_cast<int>(best.alpha * 100) / 100.0)
                         + ", skew=" + std::to_string(static_cast<int>(best.skew * 100) / 100.0)
                         + ", коэф.:";
-        for (const auto &co : best.coeffs)
-            s += " " + std::to_string(co.bit_width());
+        for (size_t i = 0; i < best.coeffs.size(); ++i) {
+            const bool nneg = !best.neg.empty() && i < best.neg.size() && best.neg[i];
+            s += " ";
+            if (nneg)
+                s += "-";
+            s += std::to_string(best.coeffs[i].bit_width());
+        }
         status_cb(s);
     }
     return best;
@@ -1280,7 +1639,7 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
                 for (size_t k = base; k < end; ++k) {
                     const u32 p = primes[k];
                     for (size_t i = 0; i < model.coeffs.size(); ++i)
-                        cm[i] = static_cast<u32>(::bignum::ops::rem_u32(model.coeffs[i], p));
+                        cm[i] = coeff_mod_u32(model, i, p);
                     std::vector<u32> roots = poly_roots_mod_p(cm, p);
                     const u16 lp = fixed_log2(p);
                     // Проективный корень при p | c_d (неунитарный полином).
@@ -1314,9 +1673,9 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
     // f(x) mod m по схеме Горнера (m < 2^32).
     auto eval_mod = [&](u64 x, u64 m) {
         u64 v = 0;
-        for (size_t i = ncoef; i-- > 0;) {
-            v = (v * x + ::bignum::ops::rem_u32(model.coeffs[i], static_cast<u32>(m))) % m;
-        }
+        const u32 mm = static_cast<u32>(m);
+        for (size_t i = ncoef; i-- > 0;)
+            v = (v * x + coeff_mod_u32(model, i, mm)) % m;
         return v;
     };
 
@@ -1338,7 +1697,7 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
         u64 dv = 0;
         for (size_t k = ncoef; k-- > 1;) {
             dv = (dv * r0
-                  + static_cast<u64>(k) * ::bignum::ops::rem_u32(model.coeffs[k], p))
+                  + static_cast<u64>(k) * coeff_mod_u32(model, k, p))
                  % p;
         }
         if (dv == 0) {
@@ -1371,7 +1730,7 @@ inline FactorBase build_factor_base(const PolyModel<T> &model, const GnfsParams 
         const u32 q = primes[qi];
         std::vector<u32> cm2(model.coeffs.size());
         for (size_t i = 0; i < model.coeffs.size(); ++i)
-            cm2[i] = static_cast<u32>(::bignum::ops::rem_u32(model.coeffs[i], q));
+            cm2[i] = coeff_mod_u32(model, i, q);
         auto roots = poly_roots_mod_p(cm2, q);
         if (roots.empty())
             continue;

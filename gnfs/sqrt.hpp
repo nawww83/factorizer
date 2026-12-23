@@ -1240,7 +1240,7 @@ inline bool rq_scale_sub_small_safe(u32 cd, u32 q, size_t small_len)
 // rq_sub в псевдоредукции, не создавая промежуточных RadixQ.
 inline void rq_scale_sub_small(RadixQ &row, const RadixQ &lead,
                                const RadixQ &small, size_t small_len, u32 cd,
-                               u32 q, size_t K)
+                               u32 q, size_t K, bool small_neg = false)
 {
     const u64 invq = static_cast<u64>((static_cast<unsigned __int128>(1) << 64) / q);
     const size_t nrow = std::min(row.size(), K);
@@ -1252,8 +1252,13 @@ inline void rq_scale_sub_small(RadixQ &row, const RadixQ &lead,
         i64 cur = carry + (s < nrow ? static_cast<i64>(cd) * row[s] : 0);
         const size_t m_lo = s >= nlead ? s - nlead + 1 : 0;
         const size_t m_hi = std::min(s, small_len - 1);
-        for (size_t m = m_lo; m <= m_hi; ++m)
-            cur -= static_cast<i64>(lead[s - m]) * small[m];
+        for (size_t m = m_lo; m <= m_hi; ++m) {
+            const i64 v = static_cast<i64>(lead[s - m]) * small[m];
+            if (small_neg)
+                cur += v;
+            else
+                cur -= v;
+        }
         u32 rem = 0;
         i64 quot = 0;
         if (cur >= 0) {
@@ -2151,7 +2156,8 @@ inline std::vector<RadixQ> poly_pseudo_mul_radix_q(const std::vector<RadixQ> &A,
                                                    const std::vector<RadixQ> &f_raw, u32 cd,
                                                    u32 q, size_t k_lvl, size_t d,
                                                    size_t &steps_out,
-                                                   NttArena *arena = nullptr)
+                                                   NttArena *arena = nullptr,
+                                                   const std::vector<bool> *f_neg = nullptr)
 {
     steps_out = 0;
     auto trim_len = [&](const RadixQ &v) -> size_t {
@@ -2283,17 +2289,23 @@ inline std::vector<RadixQ> poly_pseudo_mul_radix_q(const std::vector<RadixQ> &A,
                 jj >= 0 && jj < static_cast<int>(d)
                 && static_cast<size_t>(jj) < f_raw.size()
                 && fr_lens[static_cast<size_t>(jj)] > 0;
+            const bool small_neg =
+                has_sub && f_neg && static_cast<size_t>(jj) < f_neg->size()
+                && (*f_neg)[static_cast<size_t>(jj)];
             if (has_sub && fused_ok) {
                 const size_t j = static_cast<size_t>(jj);
                 rq_scale_sub_small(prod[t], lead, f_raw[j], fr_lens[j], cd, q,
-                                   k_lvl);
+                                   k_lvl, small_neg);
             } else {
                 prod[t] = rq_mul_scalar(prod[t], cd, q, k_lvl);
                 if (has_sub) {
                     const size_t j = static_cast<size_t>(jj);
                     const RadixQ sub = rq_mul(lead, f_raw[j], q, k_lvl,
                                               par_red ? nullptr : arena);
-                    prod[t] = rq_sub(prod[t], sub, q, k_lvl);
+                    if (small_neg)
+                        prod[t] = rq_add(prod[t], sub, q, k_lvl);
+                    else
+                        prod[t] = rq_sub(prod[t], sub, q, k_lvl);
                 }
             }
         };
@@ -2333,17 +2345,27 @@ public:
         : m_n(n), m_model(model), m_d(model.d)
     {
         m_coeffs = model.coeffs;
+        m_neg = model.neg;
+        if (m_neg.size() != m_coeffs.size())
+            m_neg.assign(m_coeffs.size(), false);
         m_m = model.m;
-        // f'(m) mod N
+        // f'(m) mod N с учётом знаков коэффициентов
         T deriv(0);
         T m_pow(1);
         for (int i = 1; i <= m_d; ++i) {
             T term = ::bignum::ops::div_r(m_coeffs[static_cast<size_t>(i)], m_n);
             ::bignum::ops::mult_mod(term, T(static_cast<u64>(i)), m_n);
             ::bignum::ops::mult_mod(term, m_pow, m_n);
-            deriv = deriv + term;
-            if (deriv >= m_n)
-                deriv = deriv - m_n;
+            if (coeff_neg(static_cast<size_t>(i))) {
+                if (deriv >= term)
+                    deriv = deriv - term;
+                else
+                    deriv = m_n - (term - deriv);
+            } else {
+                deriv = deriv + term;
+                if (deriv >= m_n)
+                    deriv = deriv - m_n;
+            }
             ::bignum::ops::mult_mod(m_pow, m_m, m_n);
         }
         m_deriv_m = deriv;
@@ -2434,6 +2456,11 @@ public:
     void set_rat_bounds(const std::vector<u32> &bounds) { m_p_rat = bounds; }
 
 private:
+    bool coeff_neg(size_t i) const
+    {
+        return i < m_neg.size() && m_neg[i];
+    }
+
     std::optional<T> compute_sqrt(const std::vector<std::pair<i64, u32>> &pairs,
                                   double norm_bits) const
     {
@@ -2454,7 +2481,7 @@ private:
                 continue;
             bool ok = true;
             for (size_t i = 0; i <= d; ++i)
-                f_mod_q[i] = ::bignum::ops::rem_u32(m_coeffs[i], cand);
+                f_mod_q[i] = coeff_mod_u32(m_model, i, cand);
             // Полином может быть неунитарным (c_d > 1). Для арифметики в
             // F_q[x]/(f) приводим его к моническому виду делением на c_d:
             // корни и поле от этого не меняются, а все вычисления ниже
@@ -2493,7 +2520,7 @@ private:
         std::vector<u32> f_deriv_q(d, 0);
         for (size_t i = 1; i <= d; ++i)
             f_deriv_q[i - 1] = static_cast<u32>(
-                (1ULL * i * ::bignum::ops::rem_u32(m_coeffs[i], q)) % q);
+                (1ULL * i * coeff_mod_u32(m_model, i, q)) % q);
         std::vector<u32> prod_q = poly_mul_mod_q(f_deriv_q, f_deriv_q, f_mod_q, q);
         size_t ab_seen = 0;
         for (const auto &ab : pairs) {
@@ -2710,6 +2737,8 @@ private:
             f_out.assign(d + 1, RadixQ(K, 0));
             for (size_t i = 0; i <= d; ++i) {
                 RadixQ ci = rq_from_T(m_coeffs[i], q, K);
+                if (coeff_neg(i))
+                    ci = rq_sub(RadixQ(K, 0), ci, q, K);
                 if (non_monic)
                     ci = rq_mul(ci, inv_lead, q, K, &ntt_arena);
                 f_out[i] = std::move(ci);
@@ -2732,7 +2761,9 @@ private:
             std::vector<RadixQ> f_deriv_rq(d, RadixQ(K, 0));
             for (size_t i = 1; i <= d; ++i) {
                 const RadixQ deg_rq = rq_from_signed(static_cast<i64>(i), q, K);
-                const RadixQ ci = rq_from_T(m_coeffs[i], q, K);
+                RadixQ ci = rq_from_T(m_coeffs[i], q, K);
+                if (coeff_neg(i))
+                    ci = rq_sub(RadixQ(K, 0), ci, q, K);
                 f_deriv_rq[i - 1] = rq_mul(ci, deg_rq, q, K, &ntt_arena);
             }
             if (stop_requested())
@@ -3074,7 +3105,8 @@ private:
                 auto rhs = extend_node(level[i + 1], k_lvl);
                 if (non_monic) {
                     size_t steps = 0;
-                    node = poly_pseudo_mul_radix_q(lhs, rhs, f_raw, cd, q, k_lvl, d, steps, wa);
+                    node = poly_pseudo_mul_radix_q(lhs, rhs, f_raw, cd, q, k_lvl, d, steps, wa,
+                                                   &m_neg);
                     e_out = node_exp[i] + node_exp[i + 1] + steps;
                 } else {
                     node = poly_mul_radix_q(lhs, rhs, f_rq, q, k_lvl, d, wa);
@@ -3161,6 +3193,7 @@ private:
     PolyModel<T> m_model;
     int m_d = 5;
     std::vector<T> m_coeffs;
+    std::vector<bool> m_neg;
     T m_m;
     T m_deriv_m;
     size_t m_coeff_bits = 0;

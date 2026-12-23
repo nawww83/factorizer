@@ -840,9 +840,16 @@ public:
               const FactorBase &fb)
         : m_n(n), m_model(model), m_params(params), m_fb(fb), m_d(model.d)
     {
+        m_neg_coeffs = model.neg;
+        if (m_neg_coeffs.size() != model.coeffs.size())
+            m_neg_coeffs.assign(model.coeffs.size(), false);
         m_ld_coeffs.resize(model.coeffs.size());
-        for (size_t i = 0; i < model.coeffs.size(); ++i)
-            m_ld_coeffs[i] = to_long_double_u(model.coeffs[i]);
+        for (size_t i = 0; i < model.coeffs.size(); ++i) {
+            long double v = to_long_double_u(model.coeffs[i]);
+            if (m_neg_coeffs[i])
+                v = -v;
+            m_ld_coeffs[i] = v;
+        }
         m_ld_m = to_long_double_u(model.m);
         m_log2_m = std::log2(static_cast<double>(m_ld_m));
 
@@ -962,6 +969,7 @@ private:
     int m_d = 5;
 
     std::vector<long double> m_ld_coeffs;
+    std::vector<bool> m_neg_coeffs;
     std::vector<U256> m_coeff_u256;
     long double m_ld_m = 0.0L;
     double m_log2_m = 0.0;
@@ -1171,46 +1179,69 @@ private:
         }
     }
 
-    // |F(a,b)| в U256 при m_w[i] = c_i b^(d-i).
+    // |F(a,b)| в U256 при m_w[i] = |c_i| b^(d-i), с учётом знаков c_i.
     bool algebraic_norm(i64 a, const std::vector<U256> &w, U256 &out256, bool &neg) const
     {
         const int d = m_d;
         const u64 ua = static_cast<u64>(a < 0 ? -a : a);
         const u64 y = ua * ua;
-        U256 even, odd;
+        const auto coeff_neg = [&](size_t i) {
+            return !m_neg_coeffs.empty() && i < m_neg_coeffs.size() && m_neg_coeffs[i];
+        };
+        const auto add_signed = [](U256 &pos, U256 &negv, const U256 &term, bool tneg) {
+            if (tneg)
+                negv.add(term);
+            else
+                pos.add(term);
+        };
+        const auto normalize = [](U256 &pos, U256 &negv) {
+            if (pos >= negv) {
+                pos.sub(negv);
+                negv = U256(0);
+            } else {
+                negv.sub(pos);
+                pos = U256(0);
+            }
+        };
+        U256 ep(0), en(0), op(0), on(0);
         {
             const int J = d / 2;
-            even = w[static_cast<size_t>(2 * J)];
+            add_signed(ep, en, w[static_cast<size_t>(2 * J)], coeff_neg(static_cast<size_t>(2 * J)));
             for (int j = J - 1; j >= 0; --j) {
-                even.mul_u64(y);
-                even.add(w[static_cast<size_t>(2 * j)]);
+                ep.mul_u64(y);
+                en.mul_u64(y);
+                add_signed(ep, en, w[static_cast<size_t>(2 * j)],
+                           coeff_neg(static_cast<size_t>(2 * j)));
+                normalize(ep, en);
             }
         }
         if (d >= 1) {
             const int Jo = (d - 1) / 2;
-            odd = w[static_cast<size_t>(2 * Jo + 1)];
+            add_signed(op, on, w[static_cast<size_t>(2 * Jo + 1)],
+                       coeff_neg(static_cast<size_t>(2 * Jo + 1)));
             for (int j = Jo - 1; j >= 0; --j) {
-                odd.mul_u64(y);
-                odd.add(w[static_cast<size_t>(2 * j + 1)]);
+                op.mul_u64(y);
+                on.mul_u64(y);
+                add_signed(op, on, w[static_cast<size_t>(2 * j + 1)],
+                           coeff_neg(static_cast<size_t>(2 * j + 1)));
+                normalize(op, on);
             }
-            odd.mul_u64(ua);
+            op.mul_u64(ua);
+            on.mul_u64(ua);
+            if (a < 0)
+                std::swap(op, on);
         }
-        if (a < 0) {
-            // Нечётные степени a отрицательны: |F| = even - odd.
-            if (even >= odd) {
-                neg = false;
-                out256 = even;
-                out256.sub(odd);
-            } else {
-                neg = true;
-                out256 = odd;
-                out256.sub(even);
-            }
-        } else {
-            // Все степени положительны: F = even + odd.
+        U256 pos = ep, negv = en;
+        pos.add(op);
+        negv.add(on);
+        if (pos >= negv) {
             neg = false;
-            out256 = even;
-            out256.add(odd);
+            out256 = pos;
+            out256.sub(negv);
+        } else {
+            neg = true;
+            out256 = negv;
+            out256.sub(pos);
         }
         return !out256.is_zero();
     }
@@ -1512,7 +1543,7 @@ private:
             const u32 q = primes[qi];
             std::vector<u32> cm(m_model.coeffs.size());
             for (size_t i = 0; i < cm.size(); ++i)
-                cm[i] = static_cast<u32>(::bignum::ops::rem_u32(m_model.coeffs[i], q));
+                cm[i] = coeff_mod_u32(m_model, i, q);
             auto roots = poly_roots_mod_p(cm, q);
             for (u32 s : roots) {
                 // Простой корень: f'(s) != 0 (q неразветвлён).
