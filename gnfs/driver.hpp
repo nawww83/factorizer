@@ -385,12 +385,32 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             qlo = 0x3FFFFFFFu;
         ++qlo;
         const size_t sq_target = need_rows + need_rows / 10 + 64;
+        // q — это простое специального идеала, поэтому далеко за lp_alg оно
+        // уже почти бесполезно; для небольших lp_alg оставляем запас 32*AFB.
+        const u64 sq_qmax = std::min<u64>(
+            0x7FFFFFFFULL,
+            std::max<u64>(static_cast<u64>(params.lp_alg),
+                          static_cast<u64>(params.bound_alg) * 32ull));
+        // Останавливаемся, если несколько окон подряд добавляют меньше 1%
+        // нужных строк (но не меньше 256): на успешных прогонах 224 бит
+        // последние окна дают ~3000-4700 полных строк из ~138000, а на
+        // 256 битах выход падает ниже порога задолго до конца диапазона q.
+        const size_t sq_min_gain = std::max<size_t>(256, need_rows / 100);
         int empty_rounds = 0;
+        int low_gain_rounds = 0;
         for (int i = 0; i < 400 && engine.full_count() < need_rows; ++i) {
             if (stop_requested())
                 return std::nullopt;
-            const u32 win = std::max<u32>(1u << 16, qlo / 8);
-            const u32 qhi = (qlo > 0x7FFFFFFFu - win) ? 0x7FFFFFFFu : qlo + win;
+            if (qlo > sq_qmax) {
+                say("GNFS: special-q: диапазон q исчерпан");
+                break;
+            }
+            // Окно q растёт вместе с q, но не больше 2^22: иначе одно окно
+            // начинает занимать часы и перекрывает уже бесполезный диапазон.
+            const u32 win = std::min<u32>(
+                1u << 22, std::max<u32>(1u << 16, qlo / 8));
+            const u32 qhi = static_cast<u32>(
+                std::min<u64>(sq_qmax, static_cast<u64>(qlo) + win));
             const auto tq = std::chrono::steady_clock::now();
             GnfsSieve<T> sqs(n, model, params, fb);
             std::vector<Relation> batch = sqs.run_special_q(sq_target, qlo, qhi, status_cb);
@@ -401,18 +421,30 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
             else
                 empty_rounds = 0;
             const auto tf = std::chrono::steady_clock::now();
+            const size_t full_before = engine.full_count();
             engine.add_all(batch);
             engine.reduce();
             stats.filter_seconds += secs(tf, std::chrono::steady_clock::now());
             stats.filtered_relations = engine.full_count();
+            const size_t full_after = engine.full_count();
+            const size_t gained =
+                full_after > full_before ? full_after - full_before : 0;
+            if (gained < sq_min_gain)
+                ++low_gain_rounds;
+            else
+                low_gain_rounds = 0;
             say("GNFS: special-q: q до " + std::to_string(qhi) + ", сырых "
                 + std::to_string(stats.raw_relations) + ", полных "
-                + std::to_string(engine.full_count()) + " / " + std::to_string(need_rows));
-            if (qhi >= 0x7FFFFFFFu) {
+                + std::to_string(full_after) + " / " + std::to_string(need_rows));
+            if (qhi >= sq_qmax || qhi >= 0x7FFFFFFFu) {
                 say("GNFS: special-q: диапазон q исчерпан");
                 break;
             }
             qlo = qhi + 1;
+            if (low_gain_rounds >= 3) {
+                say("GNFS: special-q: выход упал, остановка");
+                break;
+            }
             if (empty_rounds >= 6) {
                 say("GNFS: special-q: перестало давать соотношения");
                 break;
