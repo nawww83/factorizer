@@ -1573,86 +1573,126 @@ inline void search_kleinjung_lattice(const T &n, int d, u32 sample_scale,
         ms.resize(28);
 
     const u64 Svals[] = {4, 8, 12, 16, 24, 32, 48, 64};
+    struct LatticeTask
+    {
+        T m;
+        u64 S;
+    };
+    std::vector<LatticeTask> tasks;
+    tasks.reserve(ms.size() * (sizeof(Svals) / sizeof(Svals[0])));
+    for (const T &m : ms)
+        for (u64 S : Svals)
+            tasks.push_back({m, S});
+    if (tasks.empty())
+        return;
+
     const int cols = d + 1;
-    for (const T &m : ms) {
-        if (stop_requested())
-            return;
-        for (u64 S : Svals) {
-            if (stop_requested())
-                return;
-            std::vector<std::vector<SB>> B(static_cast<size_t>(cols),
-                                           std::vector<SB>(static_cast<size_t>(cols)));
-            B[0][0] = SB::from_u(nbig);
-            T mp(1);
-            for (int i = 1; i <= d; ++i) {
-                ::bignum::ops::mult_mod(mp, m, n);
-                U2048 mod(mp);
-                U2048 neg = mod.is_zero() ? U2048(0) : (nbig - mod);
-                B[static_cast<size_t>(i)][0] = SB::from_u(neg);
-                u64 w = 1;
-                for (int j = 0; j < i; ++j)
-                    w *= S;
-                B[static_cast<size_t>(i)][static_cast<size_t>(i)] = SB(u64(w));
-            }
-            bool stopped = false;
-            auto R = kl::lll_reduce(std::move(B), stopped);
-            if (stopped)
-                return;
-            for (const auto &vec : R) {
-                if (vec[static_cast<size_t>(d)].is_zero())
-                    continue;
-                const bool flip = vec[static_cast<size_t>(d)].neg;
-                std::vector<T> coeffs(static_cast<size_t>(cols));
-                std::vector<bool> neg(static_cast<size_t>(cols), false);
-                bool ok = true;
-                for (int j = 0; j < cols; ++j) {
-                    auto v = vec[static_cast<size_t>(j)].mag;
-                    bool vneg = vec[static_cast<size_t>(j)].neg;
-                    if (j >= 1) {
-                        u64 w = 1;
-                        for (int t = 0; t < j; ++t)
-                            w *= S;
-                        if (v.mod_u64(w) != 0) {
+    const u32 nthreads = std::max(1u, ::bignum::cpu::worker_thread_count());
+    std::vector<PolyModel<T>> local_best(nthreads);
+    std::vector<double> local_score(nthreads, 1e300);
+    std::vector<bool> local_found(nthreads, false);
+    std::atomic<size_t> next_task{0};
+
+    {
+        bl::ThreadPool pool(nthreads);
+        pool.run([&](u32 t) {
+            ::bignum::cpu::pin_current_thread(t);
+            PolyModel<T> lb;
+            lb.d = d;
+            double ls = 1e300;
+            bool lf = false;
+            for (;;) {
+                if (stop_requested())
+                    break;
+                const size_t ti = next_task.fetch_add(1, std::memory_order_relaxed);
+                if (ti >= tasks.size())
+                    break;
+                const T &m = tasks[ti].m;
+                const u64 S = tasks[ti].S;
+                std::vector<std::vector<SB>> B(static_cast<size_t>(cols),
+                                               std::vector<SB>(static_cast<size_t>(cols)));
+                B[0][0] = SB::from_u(nbig);
+                T mp(1);
+                for (int i = 1; i <= d; ++i) {
+                    ::bignum::ops::mult_mod(mp, m, n);
+                    U2048 mod(mp);
+                    U2048 neg = mod.is_zero() ? U2048(0) : (nbig - mod);
+                    B[static_cast<size_t>(i)][0] = SB::from_u(neg);
+                    u64 w = 1;
+                    for (int j = 0; j < i; ++j)
+                        w *= S;
+                    B[static_cast<size_t>(i)][static_cast<size_t>(i)] = SB(u64(w));
+                }
+                bool stopped = false;
+                auto R = kl::lll_reduce(std::move(B), stopped);
+                if (stopped)
+                    break;
+                for (const auto &vec : R) {
+                    if (vec[static_cast<size_t>(d)].is_zero())
+                        continue;
+                    const bool flip = vec[static_cast<size_t>(d)].neg;
+                    std::vector<T> coeffs(static_cast<size_t>(cols));
+                    std::vector<bool> neg(static_cast<size_t>(cols), false);
+                    bool ok = true;
+                    for (int j = 0; j < cols; ++j) {
+                        auto v = vec[static_cast<size_t>(j)].mag;
+                        bool vneg = vec[static_cast<size_t>(j)].neg;
+                        if (j >= 1) {
+                            u64 w = 1;
+                            for (int t2 = 0; t2 < j; ++t2)
+                                w *= S;
+                            if (v.mod_u64(w) != 0) {
+                                ok = false;
+                                break;
+                            }
+                            v = ::bignum::ops::div_q(v, U2048(w));
+                        }
+                        if (v.bit_width() > T::BITS) {
                             ok = false;
                             break;
                         }
-                        v = ::bignum::ops::div_q(v, U2048(w));
+                        if (j == d && v.bit_width() > 32) {
+                            ok = false;
+                            break;
+                        }
+                        coeffs[static_cast<size_t>(j)] = T(v);
+                        neg[static_cast<size_t>(j)] = vneg ^ flip;
                     }
-                    if (v.bit_width() > T::BITS) {
-                        ok = false;
-                        break;
-                    }
-                    if (j == d && v.bit_width() > 32) {
-                        ok = false;
-                        break;
-                    }
-                    coeffs[static_cast<size_t>(j)] = T(v);
-                    neg[static_cast<size_t>(j)] = vneg ^ flip;
-                }
-                if (!ok || coeffs[static_cast<size_t>(d)].is_zero()
-                    || coeffs[0].is_zero())
-                    continue;
-                neg[static_cast<size_t>(d)] = false;
-                // Отбрасываем полиномы с точным корнем m (например,
-                // (x-m)*x^{d-1}): у них f(m)=0, а не ненулевое кратное N,
-                // и многочлен приводим.
-                {
-                    using U4096 = ::bignum::UInt<4096>;
-                    const U4096 mb(m);
-                    kl::SBig<4096> val;
-                    for (int j = d; j >= 0; --j) {
-                        val = val * kl::SBig<4096>::from_u(mb);
-                        kl::SBig<4096> term;
-                        term.mag = U4096(coeffs[static_cast<size_t>(j)]);
-                        term.neg = neg[static_cast<size_t>(j)];
-                        val = val + term;
-                    }
-                    if (val.is_zero())
+                    if (!ok || coeffs[static_cast<size_t>(d)].is_zero()
+                        || coeffs[0].is_zero())
                         continue;
+                    neg[static_cast<size_t>(d)] = false;
+                    // Отбрасываем полиномы с точным корнем m (например,
+                    // (x-m)*x^{d-1}): у них f(m)=0, а не ненулевое кратное N,
+                    // и многочлен приводим.
+                    {
+                        using U4096 = ::bignum::UInt<4096>;
+                        const U4096 mb(m);
+                        kl::SBig<4096> val;
+                        for (int j = d; j >= 0; --j) {
+                            val = val * kl::SBig<4096>::from_u(mb);
+                            kl::SBig<4096> term;
+                            term.mag = U4096(coeffs[static_cast<size_t>(j)]);
+                            term.neg = neg[static_cast<size_t>(j)];
+                            val = val + term;
+                        }
+                        if (val.is_zero())
+                            continue;
+                    }
+                    consider_poly_candidate(m, std::move(coeffs), std::move(neg), d,
+                                            sample_scale, forced_skew, lb, ls, lf);
                 }
-                consider_poly_candidate(m, std::move(coeffs), std::move(neg), d,
-                                        sample_scale, forced_skew, best, best_score, found);
             }
+            local_best[t] = std::move(lb);
+            local_score[t] = ls;
+            local_found[t] = lf;
+        });
+    }
+    for (u32 t = 0; t < nthreads; ++t) {
+        if (local_found[t] && (!found || local_score[t] < best_score)) {
+            best = std::move(local_best[t]);
+            best_score = local_score[t];
+            found = true;
         }
     }
 }
@@ -1669,184 +1709,260 @@ inline void search_kleinjung_polys(const T &n, int d, u32 sample_scale,
     if (d < 2)
         return;
     const auto all_primes = ::u128::utils::primes(100);
-    for (u64 lead : leads) {
-        if (stop_requested())
-            return;
-        if (lead == 0 || lead > 0xFFFFFFFFull)
-            continue;
-        const T m_hi = integer_root(::bignum::ops::div_q(n, T(lead)), static_cast<u32>(d));
-        T m_lo = integer_root(::bignum::ops::div_q(n, T(lead + 1)), static_cast<u32>(d));
-        m_lo = m_lo + T(1);
-        if (m_lo > m_hi)
-            m_lo = m_hi;
-        const T span = m_hi - m_lo;
-        const long double span_ld = to_long_double_u(span);
-        auto eval_candidate_m = [&](const T &m) {
-            if (m <= T(2))
-                return;
-            std::vector<T> coeffs;
-            std::vector<bool> neg;
-            if (!balanced_base_m(n, m, d, coeffs, neg))
-                return;
-            if (coeffs.back() != T(lead))
-                return;
-            const T cprev = coeffs[static_cast<size_t>(d - 1)];
-            consider_poly_candidate(m, std::vector<T>(coeffs), std::vector<bool>(neg), d,
-                                    sample_scale, forced_skew, best, best_score, found);
-            if (cprev + cprev > m) {
-                const T m1 = m + T(1);
-                std::vector<T> c2;
-                std::vector<bool> n2;
-                if (balanced_base_m(n, m1, d, c2, n2) && c2.back() == T(lead))
-                    consider_poly_candidate(m1, std::move(c2), std::move(n2), d, sample_scale,
-                                            forced_skew, best, best_score, found);
-            }
-        };
+    const int kUniform = [] {
+        if (const char *e = std::getenv("GNFS_POLY_SAMPLES"))
+            return std::max(0, std::atoi(e));
+        return 512;
+    }();
 
-        // Узкое окно (крупные гладкие lead): CRT не нужен, перебираем все m
-        // окна [m_lo, m_hi] и m_hi+1 целиком.
-        if (span_ld < 7429.0L) {
-            const T m_end = m_hi + T(1);
-            for (T m = m_lo;; ++m) {
-                if (stop_requested())
-                    return;
-                eval_candidate_m(m);
-                if (m >= m_end)
-                    break;
-            }
-            continue;
-        }
-        long double target = span_ld / 32.0L;
-        const long double max_m = 97.0L * 89.0L * 83.0L * 79.0L;
-        if (target > max_m)
-            target = max_m;
-        if (target < 7429.0L)
-            target = 7429.0L;
-
-        // Кандидаты p в [17,100], p не делит lead и уравнение
-        // lead*x^d == n (mod p) разрешимо.
-        struct PR
+    if (!leads.empty() && !stop_requested()) {
+        struct Candidate
         {
-            u32 p;
-            std::vector<u32> roots;
+            T m;
+            u64 lead;
         };
-        std::vector<PR> cand;
-        for (u32 p : all_primes) {
-            if (p < 17 || p > 100)
-                continue;
-            if (lead % p == 0)
-                continue;
-            std::vector<u32> fc(static_cast<size_t>(d) + 1, 0);
-            fc[static_cast<size_t>(d)] = static_cast<u32>(lead % p);
-            fc[0] = static_cast<u32>((p - (n.mod_u64(p) % p)) % p);
-            auto rts = poly_roots_mod_p(fc, p);
-            if (!rts.empty())
-                cand.push_back({p, std::move(rts)});
-        }
-        std::vector<int> best_idx;
-        long double best_diff = 1e300L;
-        const int nc = static_cast<int>(cand.size());
-        auto try_combo = [&](const std::vector<int> &idx) {
-            u64 prod = 1;
-            size_t rp = 1;
-            for (int ii : idx) {
-                prod *= cand[static_cast<size_t>(ii)].p;
-                rp *= cand[static_cast<size_t>(ii)].roots.size();
-                if (prod > 0xFFFFFFFFull || rp > 256)
-                    return;
-            }
-            if (static_cast<long double>(prod) > span_ld * 2.0L)
-                return;
-            const long double dl =
-                std::fabs(std::log(static_cast<long double>(prod)) - std::log(target));
-            if (dl < best_diff) {
-                best_diff = dl;
-                best_idx = idx;
-            }
-        };
-        if (nc >= 3) {
-            for (int a = 0; a < nc; ++a)
-                for (int b = a + 1; b < nc; ++b)
-                    for (int c = b + 1; c < nc; ++c) {
-                        try_combo({a, b, c});
-                        for (int e = c + 1; e < nc; ++e)
-                            try_combo({a, b, c, e});
+        const u32 nthreads = std::max(1u, ::bignum::cpu::worker_thread_count());
+        std::vector<std::vector<Candidate>> per_lead(leads.size());
+
+        bl::ThreadPool pool(nthreads);
+        std::atomic<size_t> next_lead{0};
+
+        // Фаза 1: по каждому lead собираем список m-кандидатов (CRT-сдвиги и
+        // равномерная выборка). Тяжёлая оценка вынесена в фазу 2, чтобы один
+        // длинный lead не держал остальные потоки.
+        pool.run([&](u32 t) {
+            ::bignum::cpu::pin_current_thread(t);
+            for (;;) {
+                if (stop_requested())
+                    break;
+                const size_t li = next_lead.fetch_add(1, std::memory_order_relaxed);
+                if (li >= leads.size())
+                    break;
+                const u64 lead = leads[li];
+                if (lead == 0 || lead > 0xFFFFFFFFull)
+                    continue;
+                auto &out = per_lead[li];
+                const T m_hi =
+                    integer_root(::bignum::ops::div_q(n, T(lead)), static_cast<u32>(d));
+                T m_lo =
+                    integer_root(::bignum::ops::div_q(n, T(lead + 1)), static_cast<u32>(d));
+                m_lo = m_lo + T(1);
+                if (m_lo > m_hi)
+                    m_lo = m_hi;
+                const T span = m_hi - m_lo;
+                const long double span_ld = to_long_double_u(span);
+                auto add_m = [&](const T &m) {
+                    if (m > T(2))
+                        out.push_back({m, lead});
+                };
+
+                // Узкое окно (крупные гладкие lead): CRT не нужен, перебираем все m
+                // окна [m_lo, m_hi] и m_hi+1 целиком.
+                if (span_ld < 7429.0L) {
+                    const T m_end = m_hi + T(1);
+                    for (T m = m_lo;; ++m) {
+                        if (stop_requested())
+                            break;
+                        add_m(m);
+                        if (m >= m_end)
+                            break;
                     }
-        }
-        if (best_idx.empty()) {
-            // Запасной вариант для малых разрядностей/малых окон.
-            for (int i = 0; i < nc && static_cast<int>(best_idx.size()) < 4; ++i)
-                best_idx.push_back(i);
-        }
-        if (best_idx.empty())
-            continue;
-        std::vector<PR> chosen;
-        chosen.reserve(best_idx.size());
-        for (int ii : best_idx)
-            chosen.push_back(cand[static_cast<size_t>(ii)]);
-
-        // CRT: все комбинации корней r (mod M).
-        std::vector<std::pair<u64, u64>> crt = {{0, 1}};
-        for (const auto &c : chosen) {
-            std::vector<std::pair<u64, u64>> next;
-            const u64 M = crt.empty() ? 1 : crt[0].second;
-            const u32 p = c.p;
-            const u64 invM = inv_mod64(M % p, p);
-            next.reserve(crt.size() * c.roots.size());
-            for (const auto &rm : crt) {
-                const u64 r = rm.first;
-                for (u32 rp : c.roots) {
-                    const u64 diff = (rp + p - static_cast<u32>(r % p)) % p;
-                    const u64 t = diff * invM % p;
-                    next.push_back({r + M * t, M * p});
+                    continue;
                 }
-            }
-            crt.swap(next);
-        }
+                long double target = span_ld / 32.0L;
+                const long double max_m = 97.0L * 89.0L * 83.0L * 79.0L;
+                if (target > max_m)
+                    target = max_m;
+                if (target < 7429.0L)
+                    target = 7429.0L;
 
-        for (const auto &rm : crt) {
-            if (stop_requested())
-                return;
-            const u64 r = rm.first;
-            const u64 M = rm.second;
-            if (M == 0)
-                continue;
-            // Выравниваем вниз, чтобы m0 попал в окно [m_lo, m_hi], где
-            // старший коэффициент равен lead.
-            const u64 rem = m_hi.mod_u64(M);
-            const u64 delta = (rem + M - (r % M)) % M;
-            const T m0 = (m_hi >= T(delta)) ? (m_hi - T(delta)) : m_hi;
-            for (int ts = -32; ts <= 32; ++ts) {
-                T m;
-                if (ts < 0) {
-                    const T off = T(M * static_cast<u64>(-ts));
-                    if (m0 <= off)
+                // Кандидаты p в [17,100], p не делит lead и уравнение
+                // lead*x^d == n (mod p) разрешимо.
+                struct PR
+                {
+                    u32 p;
+                    std::vector<u32> roots;
+                };
+                std::vector<PR> cand;
+                for (u32 p : all_primes) {
+                    if (p < 17 || p > 100)
                         continue;
-                    m = m0 - off;
-                } else {
-                    m = m0 + T(M * static_cast<u64>(ts));
+                    if (lead % p == 0)
+                        continue;
+                    std::vector<u32> fc(static_cast<size_t>(d) + 1, 0);
+                    fc[static_cast<size_t>(d)] = static_cast<u32>(lead % p);
+                    fc[0] = static_cast<u32>((p - (n.mod_u64(p) % p)) % p);
+                    auto rts = poly_roots_mod_p(fc, p);
+                    if (!rts.empty())
+                        cand.push_back({p, std::move(rts)});
                 }
-                eval_candidate_m(m);
-            }
-        }
-
-        // Дополнительное равномерное сканирование окна m: при смене m на
-        // window/(samples+1) старшие цифры сбалансированного разложения
-        // пробегают диапазон значений, что позволяет найти более сильный
-        // перекос, чем одни только CRT-сдвиги.
-        const int kUniform = [] {
-            if (const char *e = std::getenv("GNFS_POLY_SAMPLES"))
-                return std::max(0, std::atoi(e));
-            return 512;
-        }();
-        if (kUniform > 0 && span_ld >= static_cast<long double>(kUniform)) {
-            const T step = ::bignum::ops::div_q(span, T(static_cast<u64>(kUniform + 1)));
-            if (!step.is_zero()) {
-                for (int c = 1; c <= kUniform; ++c) {
-                    if ((c & 0x3F) == 0 && stop_requested())
+                std::vector<int> best_idx;
+                long double best_diff = 1e300L;
+                const int nc = static_cast<int>(cand.size());
+                auto try_combo = [&](const std::vector<int> &idx) {
+                    u64 prod = 1;
+                    size_t rp = 1;
+                    for (int ii : idx) {
+                        prod *= cand[static_cast<size_t>(ii)].p;
+                        rp *= cand[static_cast<size_t>(ii)].roots.size();
+                        if (prod > 0xFFFFFFFFull || rp > 256)
+                            return;
+                    }
+                    if (static_cast<long double>(prod) > span_ld * 2.0L)
                         return;
-                    const T m = m_lo + step * T(static_cast<u64>(c));
-                    eval_candidate_m(m);
+                    const long double dl =
+                        std::fabs(std::log(static_cast<long double>(prod)) - std::log(target));
+                    if (dl < best_diff) {
+                        best_diff = dl;
+                        best_idx = idx;
+                    }
+                };
+                if (nc >= 3) {
+                    for (int a = 0; a < nc; ++a)
+                        for (int b = a + 1; b < nc; ++b)
+                            for (int c = b + 1; c < nc; ++c) {
+                                try_combo({a, b, c});
+                                for (int e = c + 1; e < nc; ++e)
+                                    try_combo({a, b, c, e});
+                            }
+                }
+                if (best_idx.empty()) {
+                    // Запасной вариант для малых разрядностей/малых окон.
+                    for (int i = 0; i < nc && static_cast<int>(best_idx.size()) < 4; ++i)
+                        best_idx.push_back(i);
+                }
+                if (best_idx.empty())
+                    continue;
+                std::vector<PR> chosen;
+                chosen.reserve(best_idx.size());
+                for (int ii : best_idx)
+                    chosen.push_back(cand[static_cast<size_t>(ii)]);
+
+                // CRT: все комбинации корней r (mod M).
+                std::vector<std::pair<u64, u64>> crt = {{0, 1}};
+                for (const auto &c : chosen) {
+                    std::vector<std::pair<u64, u64>> next;
+                    const u64 M = crt.empty() ? 1 : crt[0].second;
+                    const u32 p = c.p;
+                    const u64 invM = inv_mod64(M % p, p);
+                    next.reserve(crt.size() * c.roots.size());
+                    for (const auto &rm : crt) {
+                        const u64 r = rm.first;
+                        for (u32 rp : c.roots) {
+                            const u64 diff = (rp + p - static_cast<u32>(r % p)) % p;
+                            const u64 t = diff * invM % p;
+                            next.push_back({r + M * t, M * p});
+                        }
+                    }
+                    crt.swap(next);
+                }
+
+                for (const auto &rm : crt) {
+                    if (stop_requested())
+                        break;
+                    const u64 r = rm.first;
+                    const u64 M = rm.second;
+                    if (M == 0)
+                        continue;
+                    // Выравниваем вниз, чтобы m0 попал в окно [m_lo, m_hi], где
+                    // старший коэффициент равен lead.
+                    const u64 rem = m_hi.mod_u64(M);
+                    const u64 delta = (rem + M - (r % M)) % M;
+                    const T m0 = (m_hi >= T(delta)) ? (m_hi - T(delta)) : m_hi;
+                    for (int ts = -32; ts <= 32; ++ts) {
+                        T m;
+                        if (ts < 0) {
+                            const T off = T(M * static_cast<u64>(-ts));
+                            if (m0 <= off)
+                                continue;
+                            m = m0 - off;
+                        } else {
+                            m = m0 + T(M * static_cast<u64>(ts));
+                        }
+                        add_m(m);
+                    }
+                }
+
+                // Дополнительное равномерное сканирование окна m: при смене m на
+                // window/(samples+1) старшие цифры сбалансированного разложения
+                // пробегают диапазон значений, что позволяет найти более сильный
+                // перекос, чем одни только CRT-сдвиги.
+                if (kUniform > 0 && span_ld >= static_cast<long double>(kUniform)
+                    && !stop_requested()) {
+                    const T step =
+                        ::bignum::ops::div_q(span, T(static_cast<u64>(kUniform + 1)));
+                    if (!step.is_zero()) {
+                        for (int c = 1; c <= kUniform; ++c) {
+                            if ((c & 0x3F) == 0 && stop_requested())
+                                break;
+                            const T m = m_lo + step * T(static_cast<u64>(c));
+                            add_m(m);
+                        }
+                    }
+                }
+            }
+        });
+
+        std::vector<Candidate> candidates;
+        size_t total = 0;
+        for (const auto &v : per_lead)
+            total += v.size();
+        candidates.reserve(total);
+        for (auto &v : per_lead)
+            for (auto &c : v)
+                candidates.push_back(std::move(c));
+        std::vector<std::vector<Candidate>>().swap(per_lead);
+
+        // Фаза 2: параллельная оценка всех кандидатов с локальным best на поток.
+        if (!candidates.empty() && !stop_requested()) {
+            std::vector<PolyModel<T>> local_best(nthreads);
+            std::vector<double> local_score(nthreads, 1e300);
+            std::vector<bool> local_found(nthreads, false);
+            std::atomic<size_t> next_cand{0};
+            pool.run([&](u32 t) {
+                ::bignum::cpu::pin_current_thread(t);
+                PolyModel<T> lb;
+                lb.d = d;
+                double ls = 1e300;
+                bool lf = false;
+                auto eval_candidate_m = [&](const T &m, u64 lead) {
+                    if (m <= T(2))
+                        return;
+                    std::vector<T> coeffs;
+                    std::vector<bool> neg;
+                    if (!balanced_base_m(n, m, d, coeffs, neg))
+                        return;
+                    if (coeffs.back() != T(lead))
+                        return;
+                    const T cprev = coeffs[static_cast<size_t>(d - 1)];
+                    consider_poly_candidate(m, std::vector<T>(coeffs), std::vector<bool>(neg), d,
+                                            sample_scale, forced_skew, lb, ls, lf);
+                    if (cprev + cprev > m) {
+                        const T m1 = m + T(1);
+                        std::vector<T> c2;
+                        std::vector<bool> n2;
+                        if (balanced_base_m(n, m1, d, c2, n2) && c2.back() == T(lead))
+                            consider_poly_candidate(m1, std::move(c2), std::move(n2), d,
+                                                    sample_scale, forced_skew, lb, ls, lf);
+                    }
+                };
+                for (;;) {
+                    if (stop_requested())
+                        break;
+                    const size_t ci = next_cand.fetch_add(1, std::memory_order_relaxed);
+                    if (ci >= candidates.size())
+                        break;
+                    eval_candidate_m(candidates[ci].m, candidates[ci].lead);
+                }
+                local_best[t] = std::move(lb);
+                local_score[t] = ls;
+                local_found[t] = lf;
+            });
+            for (u32 t = 0; t < nthreads; ++t) {
+                if (local_found[t] && (!found || local_score[t] < best_score)) {
+                    best = std::move(local_best[t]);
+                    best_score = local_score[t];
+                    found = true;
                 }
             }
         }
@@ -1872,8 +1988,8 @@ inline void search_kleinjung_polys(const T &n, int d, u32 sample_scale,
             } else {
                 nm = orig_m + T(static_cast<u64>(-k));
             }
-            consider_poly_candidate(nm, std::move(tc), std::move(tn), d, sample_scale, forced_skew,
-                                    best, best_score, found);
+            consider_poly_candidate(nm, std::move(tc), std::move(tn), d, sample_scale,
+                                    forced_skew, best, best_score, found);
         }
     }
 }
@@ -1927,9 +2043,17 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
     // могут выигрывать по score на малых разрядностях.
     std::vector<u64> base_leads = leads_overridden ? leads : std::vector<u64>{1, 2, 4, 6};
     const int kLegacy = std::min(kPerLead, 2048);
+    struct BaseTask
+    {
+        T m;
+        u64 lead;
+    };
+    std::vector<BaseTask> base_tasks;
     for (u64 lead : base_leads) {
         if (stop_requested())
             break;
+        if (lead == 0)
+            continue;
         T m_hi = integer_root(::bignum::ops::div_q(n, T(lead)), dd);
         T m_lo = integer_root(::bignum::ops::div_q(n, T(lead + 1)), dd);
         m_lo = m_lo + T(1);
@@ -1943,27 +2067,63 @@ inline PolyModel<T> select_polynomial(const T &n, int d, u32 sample_scale,
             span.is_zero()
                 ? T(0)
                 : ::bignum::ops::div_q(span, T(ncount > 1 ? ncount - 1 : 1));
+        base_tasks.reserve(base_tasks.size() + static_cast<size_t>(ncount));
         for (int c = 0; c < ncount; ++c) {
             if (stop_requested())
                 break;
             T m = span.is_zero() ? m_hi : (m_lo + step * T(static_cast<u64>(c)));
             if (m <= T(2))
                 continue;
-            std::vector<T> coeffs;
-            coeffs.reserve(static_cast<size_t>(d) + 1);
-            T temp = n;
-            for (int i = 0; i < d; ++i) {
-                T q = ::bignum::ops::div_q(temp, m);
-                T r = temp - q * m;
-                coeffs.push_back(r);
-                temp = q;
+            base_tasks.push_back({std::move(m), lead});
+        }
+    }
+    if (!base_tasks.empty() && !stop_requested()) {
+        const u32 nthreads = std::max(1u, ::bignum::cpu::worker_thread_count());
+        std::vector<PolyModel<T>> local_best(nthreads);
+        std::vector<double> local_score(nthreads, 1e300);
+        std::vector<bool> local_found(nthreads, false);
+        std::atomic<size_t> next_task{0};
+        bl::ThreadPool pool(nthreads);
+        pool.run([&](u32 t) {
+            ::bignum::cpu::pin_current_thread(t);
+            PolyModel<T> lb;
+            lb.d = d;
+            double ls = 1e300;
+            bool lf = false;
+            for (;;) {
+                if (stop_requested())
+                    break;
+                const size_t ti = next_task.fetch_add(1, std::memory_order_relaxed);
+                if (ti >= base_tasks.size())
+                    break;
+                const T &m = base_tasks[ti].m;
+                const u64 lead = base_tasks[ti].lead;
+                std::vector<T> coeffs;
+                coeffs.reserve(static_cast<size_t>(d) + 1);
+                T temp = n;
+                for (int i = 0; i < d; ++i) {
+                    T q = ::bignum::ops::div_q(temp, m);
+                    T r = temp - q * m;
+                    coeffs.push_back(r);
+                    temp = q;
+                }
+                coeffs.push_back(temp);
+                if (coeffs.back() != T(lead))
+                    continue;
+                std::vector<bool> neg(coeffs.size(), false);
+                consider_poly_candidate(m, std::move(coeffs), std::move(neg), d, sample_scale,
+                                        forced_skew, lb, ls, lf);
             }
-            coeffs.push_back(temp);
-            if (coeffs.back() != T(lead))
-                continue;
-            std::vector<bool> neg(coeffs.size(), false);
-            consider_poly_candidate(m, std::move(coeffs), std::move(neg), d, sample_scale,
-                                    forced_skew, best, best_score, found);
+            local_best[t] = std::move(lb);
+            local_score[t] = ls;
+            local_found[t] = lf;
+        });
+        for (u32 t = 0; t < nthreads; ++t) {
+            if (local_found[t] && (!found || local_score[t] < best_score)) {
+                best = std::move(local_best[t]);
+                best_score = local_score[t];
+                found = true;
+            }
         }
     }
     if (!found)

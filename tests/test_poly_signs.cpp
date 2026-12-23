@@ -122,6 +122,20 @@ int main()
                       << " bad_alg=" << bad_alg << "\n";
             ++fails;
         }
+        const size_t max_rlp = static_cast<size_t>(std::max(0, sq_cfg().rlp));
+        size_t bad_lp = 0;
+        for (const auto &r : rels) {
+            if (r.lp_rat.size() > max_rlp)
+                ++bad_lp;
+            for (const auto &e : r.lp_rat)
+                if (e.first > params.lp_rat || e.second != 1)
+                    ++bad_lp;
+        }
+        if (bad_lp) {
+            std::cout << "FAIL: special-q lp_rat bad=" << bad_lp
+                      << " rlp=" << sq_cfg().rlp << "\n";
+            ++fails;
+        }
     }
 
     std::cout << (fails == 0 ? "poly signs self-test: OK\n" : "poly signs self-test: FAILED\n");

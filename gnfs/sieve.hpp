@@ -396,15 +396,10 @@ struct SqCong
     i64 gt = 0;   // шаг по v между активными строками
     i64 gu0 = 0;  // начальное u-смещение (0 <= gu0 < gs) для первой активной строки
     i64 gdu = 0;  // приращение смещения при переходе к следующей активной строке
-    // Случай B (p >= Du): наклоны границ j по столбцу i для ограничений по u и
-    // по v. Считаются один раз на q в sq_make_cong; в sq_enum_cong только
-    // целочисленные шаги (SqFloor::next), без делений и double.
-    i64 u_s = 0, u_dq = 0, u_dr = 0;
-    i64 v_s = 0, v_dq = 0, v_dr = 0;
-    u32 u_d = 1, v_d = 1;
 };
 
-inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv);
+inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv,
+                            bool centered = false);
 
 // Быстрый обратный по простому модулю p (0 < a < p): 32-битные деления
 // в расширенном Евклиде вместо 64-битных. Коэффициенты Безу помещаются в i64.
@@ -429,7 +424,8 @@ inline u32 inv_mod_prime_u32(u32 a, u32 m)
 // Дополнить конгруэнцию по уже вычисленному k = -c2/c1 (mod m).
 // Для m < du достаточно случая A (u = k*v mod m): базис решётки и наклоны
 // при этом не нужны, что экономит частичный Евклид на малых простых.
-inline void sq_finish_cong_from_k(SqCong &c, u32 m, u32 k, i64 du, i64 dv)
+inline void sq_finish_cong_from_k(SqCong &c, u32 m, u32 k, i64 du, i64 dv,
+                                  bool centered = false)
 {
     c.k = k;
     c.ok = true;
@@ -511,30 +507,34 @@ inline void sq_finish_cong_from_k(SqCong &c, u32 m, u32 k, i64 du, i64 dv)
         c.ok = false;
         return;
     }
-    // Наклоны границ j для 4 последовательностей (по u и по v): в
-    // sq_enum_cong они только сдвигаются сложениями на каждый столбец i.
-    {
-        const i64 vx = c.x2, vy = c.y2;
-        const i64 u_s = (vx > 0) ? c.x1 : -c.x1;
-        const i64 v_s = (vy > 0) ? c.y1 : -c.y1;
-        const u32 ud = static_cast<u32>(vx > 0 ? vx : -vx);
-        const u32 vd = static_cast<u32>(vy > 0 ? vy : -vy);
-        const i64 udq = SqFloor::fdiv_inv(u_s, static_cast<i64>(ud), 1.0 / ud);
-        const i64 vdq = SqFloor::fdiv_inv(v_s, static_cast<i64>(vd), 1.0 / vd);
-        c.u_s = u_s;
-        c.u_d = std::max<u32>(1, ud);
-        c.u_dq = udq;
-        c.u_dr = u_s - udq * static_cast<i64>(ud);
-        c.v_s = v_s;
-        c.v_d = std::max<u32>(1, vd);
-        c.v_dq = vdq;
-        c.v_dr = v_s - vdq * static_cast<i64>(vd);
+    // Быстрое отсечение пустых попаданий для центрированного прямоугольника
+    // [-U,U]x[-V,V] (так устроена область special-q): если ни один базисный
+    // вектор и ни одна ближайшая их комбинация не лежит в области, точек в ней
+    // нет — не считаем наклоны и не запускаем sq_enum_cong.
+    if (centered) {
+        const i64 U = (du - 1) / 2;
+        const i64 V = (dv - 1) / 2;
+        auto fits = [&](i64 i, i64 j) {
+            const __int128 u = static_cast<__int128>(i) * c.x1
+                               + static_cast<__int128>(j) * c.x2;
+            const __int128 v = static_cast<__int128>(i) * c.y1
+                               + static_cast<__int128>(j) * c.y2;
+            return u >= -U && u <= U && v >= -V && v <= V;
+        };
+        if (!fits(1, 0) && !fits(0, 1) && !fits(1, 1) && !fits(1, -1)) {
+            c.ok = false;
+            return;
+        }
     }
+    // Наклоны границ j (u_s/u_d/u_dq/u_dr и v_*) теперь считаются в
+    // sq_enum_cong только для непустых конгруэнций: для пустых (i_lo > i_hi)
+    // и одно-столбцовых они не нужны.
 }
 
 // Конгруэнция по простому модулю p (rat/alg факторная база): gcd(c1,p)==1,
 // отдельный быстрый путь без gcd и с 32-битным обратным.
-inline SqCong sq_make_cong_prime(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
+inline SqCong sq_make_cong_prime(u32 p, u32 c1, u32 c2, i64 du, i64 dv,
+                                 bool centered = false)
 {
     SqCong c;
     c.p = p;
@@ -542,13 +542,13 @@ inline SqCong sq_make_cong_prime(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
         return c;
     if (c1 == 0) {
         // v = 0 (mod p): редкий случай, общий путь с gdir.
-        return sq_make_cong(p, c1, c2, du, dv);
+        return sq_make_cong(p, c1, c2, du, dv, centered);
     }
     const u32 inv = inv_mod_prime_u32(c1, p);
     const u32 k = static_cast<u32>((static_cast<u64>(p)
                                     - static_cast<u64>(c2) * inv % p)
                                    % p);
-    sq_finish_cong_from_k(c, p, k, du, dv);
+    sq_finish_cong_from_k(c, p, k, du, dv, centered);
     return c;
 }
 
@@ -558,7 +558,7 @@ inline SqCong sq_make_cong_prime(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
 // c1*u = -c2*v (mod m) — по строкам. Оно разрешимо по u только при
 // g | c2*v, то есть на строках v = v0 (mod m/gcd(c2,g)); на такой строке
 // u = u0 (mod s), s = m/g. Делим только при построении (на q, а не на точку).
-inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
+inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv, bool centered)
 {
     SqCong c;
     c.p = p;
@@ -612,7 +612,7 @@ inline SqCong sq_make_cong(u32 p, u32 c1, u32 c2, i64 du, i64 dv)
     const u32 k = static_cast<u32>((static_cast<u64>(m)
                                     - static_cast<u64>(c2) * static_cast<u32>(t) % m)
                                    % m);
-    sq_finish_cong_from_k(c, m, k, du, dv);
+    sq_finish_cong_from_k(c, m, k, du, dv, centered);
     return c;
 }
 
@@ -701,8 +701,9 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
     // Случай B: в строке ровно одна точка, перебираем по столбцам базиса.
     // Границы j берём сразу по обоим ограничениям — по u и по v: иначе на
     // узкой полосе v (L1-тайл) перебор шёл бы по всем j из ширины u и почти
-    // всё отбрасывал. Обе пары границ — последовательности floor((C-i*S)/D),
-    // наклоны S/D уже разложены в sq_make_cong, внутри цикла только сложения.
+    // всё отбрасывал. Обе пары границ — последовательности floor((C-i*S)/D);
+    // наклоны S/D раскладываются здесь только для непустых конгруэнций,
+    // внутри цикла по i — только сложения.
     const i64 cx = c.x1, cy = c.y1, vx = c.x2, vy = c.y2;
     const i64 det = cx * vy - vx * cy; // = ±p
     const i64 D = (det < 0 ? -det : det);
@@ -721,22 +722,54 @@ inline void sq_enum_cong(const SqCong &c, i64 u_lo, i64 u_hi, i64 v_lo, i64 v_hi
     const i64 nlo = (nmin - flo * D != 0) ? flo + 1 : flo; // ceil(nmin/D)
     const i64 i_lo = (det > 0) ? nlo : -fhi;
     const i64 i_hi = (det > 0) ? fhi : -nlo;
+    if (i_lo > i_hi)
+        return;
 
+    const i64 u_s = (vx > 0) ? cx : -cx;
+    const i64 v_s = (vy > 0) ? cy : -cy;
+    const u32 ud = std::max<u32>(1, static_cast<u32>(vx > 0 ? vx : -vx));
+    const u32 vd = std::max<u32>(1, static_cast<u32>(vy > 0 ? vy : -vy));
+    const double inv_ud = 1.0 / static_cast<double>(ud);
+    const double inv_vd = 1.0 / static_cast<double>(vd);
     const i64 u_lo_j = (vx > 0) ? u_lo : -u_hi;
     const i64 u_hi_j = (vx > 0) ? u_hi : -u_lo;
     const i64 v_lo_j = (vy > 0) ? v_lo : -v_hi;
     const i64 v_hi_j = (vy > 0) ? v_hi : -v_lo;
+    if (i_lo == i_hi) {
+        // Один столбец: не заводим 4 SqFloor и не крутим next(); считаем
+        // границы j напрямую парой делений.
+        const i64 i = i_lo;
+        const i64 udl = static_cast<i64>(ud);
+        const i64 vdl = static_cast<i64>(vd);
+        const i64 j_lo = std::max(
+            SqFloor::fdiv_inv(u_lo_j + udl - 1 - i * u_s, udl, inv_ud),
+            SqFloor::fdiv_inv(v_lo_j + vdl - 1 - i * v_s, vdl, inv_vd));
+        const i64 j_hi = std::min(
+            SqFloor::fdiv_inv(u_hi_j - i * u_s, udl, inv_ud),
+            SqFloor::fdiv_inv(v_hi_j - i * v_s, vdl, inv_vd));
+        if (j_lo <= j_hi) {
+            i64 u = i * cx + j_lo * vx, v = i * cy + j_lo * vy;
+            for (i64 j = j_lo; j <= j_hi; ++j) {
+                mark(u, v);
+                u += vx;
+                v += vy;
+            }
+        }
+        return;
+    }
+    const i64 udq = SqFloor::fdiv_inv(u_s, static_cast<i64>(ud), inv_ud);
+    const i64 vdq = SqFloor::fdiv_inv(v_s, static_cast<i64>(vd), inv_vd);
+    const i64 udr = u_s - udq * static_cast<i64>(ud);
+    const i64 vdr = v_s - vdq * static_cast<i64>(vd);
     SqFloor ulo_f, uhi_f, vlo_f, vhi_f;
-    const double inv_ud = 1.0 / static_cast<double>(c.u_d);
-    const double inv_vd = 1.0 / static_cast<double>(c.v_d);
-    ulo_f.set_slope_inv(c.u_dq, c.u_dr, c.u_d, inv_ud);
-    uhi_f.set_slope_inv(c.u_dq, c.u_dr, c.u_d, inv_ud);
-    vlo_f.set_slope_inv(c.v_dq, c.v_dr, c.v_d, inv_vd);
-    vhi_f.set_slope_inv(c.v_dq, c.v_dr, c.v_d, inv_vd);
-    ulo_f.value(u_lo_j + static_cast<i64>(c.u_d) - 1 - i_lo * c.u_s);
-    uhi_f.value(u_hi_j - i_lo * c.u_s);
-    vlo_f.value(v_lo_j + static_cast<i64>(c.v_d) - 1 - i_lo * c.v_s);
-    vhi_f.value(v_hi_j - i_lo * c.v_s);
+    ulo_f.set_slope_inv(udq, udr, ud, inv_ud);
+    uhi_f.set_slope_inv(udq, udr, ud, inv_ud);
+    vlo_f.set_slope_inv(vdq, vdr, vd, inv_vd);
+    vhi_f.set_slope_inv(vdq, vdr, vd, inv_vd);
+    ulo_f.value(u_lo_j + static_cast<i64>(ud) - 1 - i_lo * u_s);
+    uhi_f.value(u_hi_j - i_lo * u_s);
+    vlo_f.value(v_lo_j + static_cast<i64>(vd) - 1 - i_lo * v_s);
+    vhi_f.value(v_hi_j - i_lo * v_s);
     for (i64 i = i_lo; i <= i_hi; ++i) {
         const i64 j_lo = std::max(ulo_f.q, vlo_f.q);
         const i64 j_hi = std::min(uhi_f.q, vhi_f.q);
@@ -921,6 +954,33 @@ inline const SqCfg &sq_cfg()
     return c;
 }
 
+// Остаток x mod p по заранее посчитанной 1.0/p (double). Для |x| < 2^52
+// x и произведение x/p представимы в double без потери точности, поэтому
+// частное отличается от точного не более чем на единицу и доводится
+// поправками; это заменяет медленное 64-битное целочисленное деление.
+inline u32 sq_mod_inv(i64 x, u32 p, double invp)
+{
+    constexpr i64 kLimit = i64(1) << 52;
+    if (x > -kLimit && x < kLimit) {
+        i64 q = static_cast<i64>(static_cast<double>(x) * invp);
+        i64 r = x - q * static_cast<i64>(p);
+        if (r < 0) {
+            r += p;
+            if (r < 0)
+                r += p;
+        } else if (r >= static_cast<i64>(p)) {
+            r -= p;
+            if (r >= static_cast<i64>(p))
+                r -= p;
+        }
+        return static_cast<u32>(r);
+    }
+    i64 m = x % static_cast<i64>(p);
+    if (m < 0)
+        m += p;
+    return static_cast<u32>(m);
+}
+
 template <typename T>
 class GnfsSieve
 {
@@ -952,6 +1012,21 @@ public:
         for (size_t i = 0; i < fb.pp_rat.size(); ++i)
             m_pp_rat_mod[i] =
                 static_cast<u32>(::bignum::ops::rem_u32(model.m, fb.pp_rat[i].mod));
+
+        // Обратные 1/p для быстрого приведения (double) в special-q: простые
+        // ФБ фиксированы на всё окно q, поэтому считаем их один раз.
+        m_inv_rat.resize(fb.rat.size());
+        for (size_t i = 0; i < fb.rat.size(); ++i)
+            m_inv_rat[i] = 1.0 / static_cast<double>(fb.rat[i].p);
+        m_inv_alg.resize(fb.alg.size());
+        for (size_t i = 0; i < fb.alg.size(); ++i)
+            m_inv_alg[i] = 1.0 / static_cast<double>(fb.alg[i].p);
+        m_inv_pp_rat.resize(fb.pp_rat.size());
+        for (size_t i = 0; i < fb.pp_rat.size(); ++i)
+            m_inv_pp_rat[i] = 1.0 / static_cast<double>(fb.pp_rat[i].mod);
+        m_inv_pp_alg.resize(fb.pp_alg.size());
+        for (size_t i = 0; i < fb.pp_alg.size(); ++i)
+            m_inv_pp_alg[i] = 1.0 / static_cast<double>(fb.pp_alg[i].mod);
 
         m_coeff_u256.resize(model.coeffs.size());
         for (size_t i = 0; i < model.coeffs.size(); ++i)
@@ -1064,6 +1139,7 @@ private:
     double m_log2_m = 0.0;
     std::vector<u32> m_rat_m_mod;
     std::vector<u32> m_pp_rat_mod; // m mod p^k для FbPower рациональной стороны
+    std::vector<double> m_inv_rat, m_inv_alg, m_inv_pp_rat, m_inv_pp_alg;
     // m может не влезать в u64: при 320-400 битах и d = 5…6 это 2^64…2^80.
     // Рациональная норма |a - b*m| всё равно помещается в 128 бит
     // (m < 2^118 и b*m < 2^124), поэтому храним m в 128 битах.
@@ -1819,9 +1895,10 @@ private:
         for (u32 i = 0; i < m_fb.rat.size(); ++i) {
             const u32 p = m_fb.rat[i].p;
             const u32 r = m_rat_m_mod[i];
-            const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
-            const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv);
+            const double invp = m_inv_rat[i];
+            const u32 c1 = sq_mod_inv(B.a1 - static_cast<i64>(r) * B.b1, p, invp);
+            const u32 c2 = sq_mod_inv(B.a2 - static_cast<i64>(r) * B.b2, p, invp);
+            const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv, true);
             if (p < kL1Size) {
                 ctx.cong_rat[i] = sc;
                 ctx.small_tests.push_back(make_hit_test(i, p, c1, c2, false));
@@ -1830,32 +1907,99 @@ private:
             sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
                           [&](i64 u, i64 v) { push_big(u, v, (0u << kTagShift) | i); });
         }
-        for (u32 i = 0; i < m_fb.alg.size(); ++i) {
+        for (u32 i = 0; i < m_fb.alg.size();) {
             const u32 p = m_fb.alg[i].p;
-            const u32 r = m_fb.alg[i].r;
-            // Проективный корень (p | c_d): условие p | F — это p | b, т.е.
-            // B.b1*u + B.b2*v = 0 (mod p).
-            const u32 c1 = (r == kProjectiveRoot)
-                               ? sq_mod(B.b1, p)
-                               : sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
-            const u32 c2 = (r == kProjectiveRoot)
-                               ? sq_mod(B.b2, p)
-                               : sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv);
-            if (p < kL1Size) {
-                ctx.cong_alg[i] = sc;
-                ctx.small_tests.push_back(make_hit_test(i, p, c1, c2, true));
+            u32 i1 = i + 1;
+            while (i1 < m_fb.alg.size() && m_fb.alg[i1].p == p)
+                ++i1;
+            const u32 group = i1 - i;
+            auto cvals = [&](u32 idx, u32 &c1, u32 &c2) {
+                const u32 r = m_fb.alg[idx].r;
+                const double invp = m_inv_alg[idx];
+                // Проективный корень (p | c_d): условие p | F — это p | b, т.е.
+                // B.b1*u + B.b2*v = 0 (mod p).
+                c1 = (r == kProjectiveRoot)
+                         ? sq_mod_inv(B.b1, p, invp)
+                         : sq_mod_inv(B.a1 - static_cast<i64>(r) * B.b1, p, invp);
+                c2 = (r == kProjectiveRoot)
+                         ? sq_mod_inv(B.b2, p, invp)
+                         : sq_mod_inv(B.a2 - static_cast<i64>(r) * B.b2, p, invp);
+            };
+            auto emit = [&](u32 idx, const SqCong &sc, u32 c1, u32 c2) {
+                if (p < kL1Size) {
+                    ctx.cong_alg[idx] = sc;
+                    ctx.small_tests.push_back(make_hit_test(idx, p, c1, c2, true));
+                    return;
+                }
+                sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi, [&](i64 u, i64 v) {
+                    push_big(u, v, (1u << kTagShift) | idx);
+                });
+            };
+            if (group == 1) {
+                u32 c1 = 0, c2 = 0;
+                cvals(i, c1, c2);
+                const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv, true);
+                emit(i, sc, c1, c2);
+                i = i1;
                 continue;
             }
-            sq_enum_cong(sc, u_lo, u_hi, v_lo, v_hi,
-                          [&](i64 u, i64 v) { push_big(u, v, (1u << kTagShift) | i); });
+            // Несколько корней одного простого p: обратные к c1 считаем
+            // батчем (один расширенный Евклид на группу + умножения по
+            // модулю p), это заметно дешевле k отдельных inv_mod_prime_u32.
+            constexpr u32 kMaxGroup = 32;
+            bool batch_ok = group <= kMaxGroup;
+            u32 c1a[kMaxGroup], c2a[kMaxGroup];
+            if (batch_ok) {
+                for (u32 j = 0; j < group; ++j) {
+                    cvals(i + j, c1a[j], c2a[j]);
+                    if (c1a[j] == 0) {
+                        batch_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!batch_ok) {
+                for (u32 idx = i; idx < i1; ++idx) {
+                    u32 c1 = 0, c2 = 0;
+                    cvals(idx, c1, c2);
+                    const SqCong sc = sq_make_cong_prime(p, c1, c2, Du, Dv, true);
+                    emit(idx, sc, c1, c2);
+                }
+                i = i1;
+                continue;
+            }
+            const double invp = m_inv_alg[i];
+            auto mul_p = [&](u32 a, u32 b) {
+                return sq_mod_inv(static_cast<i64>(static_cast<u64>(a) * b), p, invp);
+            };
+            u32 prefix[kMaxGroup + 1];
+            u32 invs[kMaxGroup];
+            prefix[0] = 1;
+            for (u32 j = 0; j < group; ++j)
+                prefix[j + 1] = mul_p(prefix[j], c1a[j]);
+            u32 acc = inv_mod_prime_u32(prefix[group], p);
+            for (u32 j = group; j-- > 0;) {
+                invs[j] = mul_p(acc, prefix[j]);
+                acc = mul_p(acc, c1a[j]);
+            }
+            for (u32 j = 0; j < group; ++j) {
+                const u32 idx = i + j;
+                const u32 t = mul_p(c2a[j], invs[j]);
+                const u32 kk = (t == 0) ? 0u : (p - t);
+                SqCong sc;
+                sc.p = p;
+                sq_finish_cong_from_k(sc, p, kk, Du, Dv, true);
+                emit(idx, sc, c1a[j], c2a[j]);
+            }
+            i = i1;
         }
         for (size_t k = 0; k < m_fb.pp_rat.size(); ++k) {
             const u32 p = m_fb.pp_rat[k].mod;
             const u32 r = m_pp_rat_mod[k];
-            const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
-            const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
+            const double invp = m_inv_pp_rat[k];
+            const u32 c1 = sq_mod_inv(B.a1 - static_cast<i64>(r) * B.b1, p, invp);
+            const u32 c2 = sq_mod_inv(B.a2 - static_cast<i64>(r) * B.b2, p, invp);
+            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv, true);
             if (p < kL1Size) {
                 ctx.cong_pp_rat[k] = sc;
                 continue;
@@ -1866,9 +2010,10 @@ private:
         for (size_t k = 0; k < m_fb.pp_alg.size(); ++k) {
             const u32 p = m_fb.pp_alg[k].mod;
             const u32 r = m_fb.pp_alg[k].root;
-            const u32 c1 = sq_mod(B.a1 - static_cast<i64>(r) * B.b1, p);
-            const u32 c2 = sq_mod(B.a2 - static_cast<i64>(r) * B.b2, p);
-            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv);
+            const double invp = m_inv_pp_alg[k];
+            const u32 c1 = sq_mod_inv(B.a1 - static_cast<i64>(r) * B.b1, p, invp);
+            const u32 c2 = sq_mod_inv(B.a2 - static_cast<i64>(r) * B.b2, p, invp);
+            const SqCong sc = sq_make_cong(p, c1, c2, Du, Dv, true);
             if (p < kL1Size) {
                 ctx.cong_pp_alg[k] = sc;
                 continue;

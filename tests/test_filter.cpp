@@ -103,6 +103,24 @@ int main()
     auto again = eng.full();
     check(signatures(again) == want2, "повторная материализация стабильна");
 
+    // Асимметричный 1-RLP special-q: строки (q, r_lp) склеиваются по общему
+    // r_lp в (q1, q2), а затем две такие строки дают полную по q1, q2.
+    {
+        FilterEngine sq;
+        std::vector<Relation> b;
+        b.push_back(mk(10, {{700, 1}}, {{alg_lp_key(101, 1), 1}}));
+        b.push_back(mk(11, {{700, 1}}, {{alg_lp_key(103, 1), 1}}));
+        b.push_back(mk(12, {{701, 1}}, {{alg_lp_key(101, 1), 1}}));
+        b.push_back(mk(13, {{701, 1}}, {{alg_lp_key(103, 1), 1}}));
+        sq.add_all(b);
+        sq.reduce();
+        auto sf = signatures(sq.full());
+        auto sw = std::multiset<std::vector<i64>>{sig_of({10, 11, 12, 13})};
+        check(sf == sw && sq.full_count() == 1,
+              "цепочка (q1,r)+(q2,r) склеивается в полную строку");
+        std::printf("rlp chain: full=%zu merged=%zu\n", sq.full_count(), sq.merged());
+    }
+
     std::printf(fails ? "ТЕСТ ПРОВАЛЕН (%d)\n" : "ТЕСТ ПРОЙДЕН\n", fails);
     return fails ? 1 : 0;
 }

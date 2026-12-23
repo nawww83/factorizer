@@ -291,6 +291,44 @@ int main()
         std::printf("проверено p в области 2^21: %d\n", cases);
     }
 
+    // --- 3б. Быстрое отсечение пустых попаданий (centered=true) -----------
+    // sq_finish_cong_from_k при centered=true может сразу пометить пустую
+    // конгруэнцию; множество точек обязано совпасть с полным перечислением.
+    {
+        const i64 Uv[] = {1494, 1024, 100};
+        const i64 Vv[] = {184, 512, 100};
+        int cases = 0;
+        for (int ci = 0; ci < 3; ++ci) {
+            const i64 U = Uv[ci], V = Vv[ci], Du = 2 * U + 1;
+            for (int it = 0; it < 200; ++it) {
+                u32 p = static_cast<u32>(Du + (rng() % ((1u << 21) - Du)));
+                while (!is_prime64(p))
+                    ++p;
+                const u32 k = static_cast<u32>(rng() % p);
+                const SqCong c0 = sq_make_cong(p, 1, (p - k) % p, Du, 2 * V + 1, false);
+                const SqCong c1 = sq_make_cong(p, 1, (p - k) % p, Du, 2 * V + 1, true);
+                PtSet s0, s1;
+                sq_enum_cong(c0, -U, U, -V, V, [&](i64 u, i64 v) {
+                    if (u != 0 || v != 0)
+                        s0.insert({u, v});
+                });
+                sq_enum_cong(c1, -U, U, -V, V, [&](i64 u, i64 v) {
+                    if (u != 0 || v != 0)
+                        s1.insert({u, v});
+                });
+                ++cases;
+                if (s0 != s1) {
+                    std::printf("FAIL: centered p=%u k=%u U=%lld V=%lld: %zu vs %zu\n", p,
+                                k, static_cast<long long>(U), static_cast<long long>(V),
+                                s0.size(), s1.size());
+                    ++fails;
+                    break;
+                }
+            }
+        }
+        std::printf("проверено centered-отсечение: %d\n", cases);
+    }
+
     // --- 4. L1-тайлы: объединение узких полос v совпадает с прямоугольником ---
     // Проверяет обрезку границ j сразу по u и по v (4 последовательности) и
     // корректность на тайлах высотой как kL1Size / Du.
