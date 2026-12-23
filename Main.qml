@@ -366,8 +366,12 @@ ApplicationWindow {
                 onActivated: backend.method = currentIndex
 
                 contentItem: Text {
+                    // contentItem уже получает ширину за вычетом правого
+                    // отступа ComboBox под индикатор (40 px), поэтому второй
+                    // раз вычитать indicator.width нельзя — иначе остаётся
+                    // ~30 px и «GNFS» превращается в «G...».
+                    width: methodCombo.availableWidth
                     leftPadding: 8
-                    rightPadding: methodCombo.indicator.width + methodCombo.spacing
                     text: methodCombo.displayText
                     font: methodCombo.font
                     color: methodCombo.enabled ? colTextPrimary : colTextSecondary
