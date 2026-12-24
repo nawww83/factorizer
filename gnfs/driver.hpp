@@ -353,9 +353,11 @@ inline std::optional<T> gnfs_factor(const T &n, u32 bits, GnfsParams params,
         std::lround(static_cast<double>(region_scale) * skew_sqrt));
     u32 region_b = 1; // следующее b, которое надо просеять
     // Максимальная ширина полосы A из памяти: W = 2A+1, на поток нужно
-    // 2*(2A+1) u16 под логи и (2A+1) байт под отметки; 2^21 при 20 потоках —
-    // около 250 МБ.
-    const u32 kRegionAMax = 1u << 21;
+    // 2*(2A+1) u16 под логи и (2A+1) байт под отметки. 2^21 не хватало
+    // 300-битному прогону: special-q исчерпывал q при нехватке ~21% строк,
+    // а линейный fallback упирался в предел области на 256794/262389.
+    // 2^23 при 16 рабочих потоках — около 1.3 ГБ, что допустимо.
+    const u32 kRegionAMax = 1u << 23;
     const u32 kRegionScaleMax = std::max<u32>(
         1u, static_cast<u32>(static_cast<double>(kRegionAMax) / skew_sqrt));
     FilterEngine engine;
